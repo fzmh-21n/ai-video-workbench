@@ -1641,12 +1641,18 @@ export default function BatchPanel({
     setFinalDownloading(true);
     try {
       const stored = await allTasks();
-      const completed = preferredBatchDownloadTasks(items, stored);
-      if (!completed.length) throw new Error("当前还没有取得下载地址的成功视频，请稍后刷新任务状态");
+      const requested = includeDownloaded ? items.filter((item) => item.status === "generated") : filterBatchItems(items, "undownloaded");
+      const completed = preferredBatchDownloadTasks(requested, stored);
+      const missing = requested.length - completed.length;
+      if (!completed.length) throw new Error(requested.length
+        ? `当前有 ${requested.length} 节待下载，但未找到对应的成功任务记录；任务和下载标记均已保留，请导出任务备份以便核对，不能视为全部已下载`
+        : "当前没有待下载的已生成章节");
       const unfinished = Math.max(0, items.length - Number(summary.generated || 0));
-      await onDownloadTasks(completed, `final-${Date.now()}`, `多章节阶段合集（已生成 ${summary.generated || 0}/${items.length} 节${unfinished ? `，其余 ${unfinished} 节暂不下载` : ""}）`, { includeDownloaded });
+      // 待下载范围已经由左侧章节筛选；不能再用另一层历史标记跳过这些节。
+      const result = await onDownloadTasks(completed, `final-${Date.now()}`, `多章节阶段合集（已生成 ${summary.generated || 0}/${items.length} 节${unfinished ? `，其余 ${unfinished} 节暂不下载` : ""}）`, { includeDownloaded: true });
       const refreshed = await allTasks();
       setItems((values) => withDownloadedFlags(values, refreshed));
+      if (missing) onNotice(`本次下载成功 ${result?.downloadedTaskIds?.length || 0} 节；另有 ${missing} 节未找到对应的成功任务记录，仍未下载，不能视为全部已下载`);
     } catch (error) {
       onNotice(error.message || "最终下载失败");
     } finally {
@@ -1701,16 +1707,21 @@ export default function BatchPanel({
     setFinalDownloading(true);
     try {
       const stored = await allTasks();
-      const completed = preferredBatchDownloadTasks(overnightItems, stored);
-      if (!completed.length) throw new Error("托管任务目前还没有可下载的成功视频，工作台会继续自动查询");
-      await onDownloadTasks(
+      const requested = filterBatchItems(overnightItems, "undownloaded");
+      const completed = preferredBatchDownloadTasks(requested, stored);
+      const missing = requested.length - completed.length;
+      if (!completed.length) throw new Error(requested.length
+        ? `托管有 ${requested.length} 节待下载，但未找到对应的成功任务记录，不能视为全部已下载`
+        : "托管任务当前没有待下载的已生成章节");
+      const result = await onDownloadTasks(
         completed,
         `overnight-${overnightPlan.createdAt}`,
         `离开托管任务（已生成 ${overnightReport.generated}/${overnightReport.itemCount} 节）`,
-        { includeDownloaded: false },
+        { includeDownloaded: true },
       );
       const refreshed = await allTasks();
       setItems((values) => withDownloadedFlags(values, refreshed));
+      if (missing) onNotice(`本次托管下载成功 ${result?.downloadedTaskIds?.length || 0} 节；另有 ${missing} 节未找到对应的成功任务记录，仍未下载`);
     } catch (error) {
       onNotice(error.message || "托管任务下载失败");
     } finally {

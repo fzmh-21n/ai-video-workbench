@@ -59,7 +59,7 @@ test("LG V2 rejects absent/invalid resolutions instead of omitting or silently r
   assert.equal(lwaigcVideoPayload("lg-sd2.5-v1", input, "old").resolution, "1080p");
   assert.equal("resolution" in lwaigcVideoPayload("mf-sd2.5-v2", input, "fixed"), false);
   assert.equal("resolution" in lwaigcVideoPayload("future-model", input, "unknown"), false);
-  assert.equal(lwaigcSelectedResolution("some-other-model", "opaque-value"), "opaque-value");
+  assert.equal(lwaigcSelectedResolution("some-other-model", "opaque-value"), null);
 });
 
 test("a saved generic profile on the LWAIGC official host migrates to its unified adapter", () => {

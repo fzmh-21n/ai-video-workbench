@@ -186,9 +186,21 @@ export function recoverBatchItemTaskIds(item, storedTasks) {
     .filter(Boolean);
 }
 
-export function batchItemDownloadCandidates(item, storedTasks) {
-  return batchItemTasks(item, storedTasks)
-    .filter((task) => task.status === "completed" && task.reviewStatus !== "dissatisfied")
+export function batchItemDownloadCandidates(item, storedTasks, { forDownload = false } = {}) {
+  const lookup = Array.isArray(storedTasks) || !storedTasks ? createBatchTaskLookup(storedTasks) : storedTasks;
+  const matches = batchItemTasks(item, lookup);
+  const strict = matches
+    .filter((task) => task.status === "completed" && task.reviewStatus !== "dissatisfied");
+  const title = normalizedBatchTitle(item?.sourceName);
+  // 已生成视频按准确任务 ID 下载；编辑草稿或参考素材不能让原视频失联。
+  // 此路径不用于生成状态推断，且仍核对原 TXT 与节号，绝不只按节号猜任务。
+  const tracked = !matches.length && forDownload && item?.status === "generated" && title && Number(item.section) > 0
+    ? (item.taskIds || []).map((id) => lookup.byId.get(id)).filter((task) => (
+        task?.status === "completed" && task.reviewStatus !== "dissatisfied"
+        && normalizedBatchTitle(task.batchTitle) === title
+        && Number(task.batchSection) === Number(item.section)
+      )) : [];
+  return (strict.length ? strict : tracked)
     .sort((left, right) => (
       Number(Boolean(right?.downloadedAtMs)) - Number(Boolean(left?.downloadedAtMs))
       || Number(Boolean(right?.sourceVideoUrl)) - Number(Boolean(left?.sourceVideoUrl))
@@ -199,7 +211,7 @@ export function batchItemDownloadCandidates(item, storedTasks) {
 export function preferredBatchDownloadTasks(items, storedTasks) {
   const lookup = Array.isArray(storedTasks) || !storedTasks ? createBatchTaskLookup(storedTasks) : storedTasks;
   return (items || []).flatMap((item) => {
-    const candidates = batchItemDownloadCandidates(item, lookup);
+    const candidates = batchItemDownloadCandidates(item, lookup, { forDownload: true });
     if (!candidates.length) return [];
     return [{ ...candidates[0], downloadAlternatives: candidates.slice(1) }];
   });

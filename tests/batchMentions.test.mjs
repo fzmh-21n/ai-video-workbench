@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { batchImageReferenceIssues, reindexBatchReferences as reindex, reconcileBatchReferenceTags } from "../src/batchReferences.js";
 import { imageReferenceIssues, internalizeProjectAliases, normalizeImageReferenceBindings, planProjectReferences } from "../src/projectReferences.js";
 
-const source = readFileSync(new URL("../src/BatchPanel.jsx", import.meta.url), "utf8");
+const source = readFileSync(new URL("../src/BatchPanel.jsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const refs = [
   { id: "image", kind: "image", source: "manual", tag: "@Image1", name: "角色.png" },
   { id: "audio", kind: "audio", source: "manual", tag: "@Audio1", name: "声音3.mp3" },

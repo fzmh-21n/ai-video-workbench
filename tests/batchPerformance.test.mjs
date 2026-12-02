@@ -9,7 +9,7 @@ import { batchItemDownloadCandidates, createBatchTaskLookup, recoverBatchItemTas
 import { reconciledBatchTerminalState } from "../src/batchPrompts.js";
 import { normalizedTaskProgress } from "../src/taskProgress.js";
 
-const source = readFileSync(new URL("../src/BatchPanel.jsx", import.meta.url), "utf8");
+const source = readFileSync(new URL("../src/BatchPanel.jsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 
 test("batch pagination bounds rendered rows without changing the complete list", async () => {
   const { batchItemPage } = await import("../src/batchPerformance.js");
@@ -114,7 +114,8 @@ test("pagination never limits batch selection, matching, submission or download 
   assert.doesNotMatch(source, /visibleItems\.map\(\(item\) =>/);
   assert.match(source, /preuploadItems\(items\.filter/);
   assert.match(source, /submitSelected\(items\.filter\(canBatchResubmit\)/);
-  assert.match(source, /preferredBatchDownloadTasks\(items, stored\)/);
+  assert.match(source, /filterBatchItems\(items, "undownloaded"\)/);
+  assert.match(source, /preferredBatchDownloadTasks\(requested, stored\)/);
 });
 
 test("download reconciliation preserves unchanged rows, task IDs and the full array", () => {

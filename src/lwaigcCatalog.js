@@ -1,3 +1,5 @@
+const SD25_IMAGE_AUDIO_MODELS = ["xn-sd2.5-v1", "hy-sd2.5-v3"];
+
 export const LWAIGC_VIDEO_MODELS = [
   "dq-sd933-pro",
   "dq-sd933-pro-face",
@@ -39,6 +41,7 @@ export const LWAIGC_VIDEO_MODELS = [
   "gt-sd2.5-1000",
   "gt-sd2.5-301010",
   "dbb-sd2.5-v1",
+  ...SD25_IMAGE_AUDIO_MODELS,
   "qi-sd2.5-v1",
   "mf-sd2.5-v2",
   "dbb-sd2.5-v2",
@@ -181,6 +184,9 @@ export function lwaigcCapability(modelName) {
   if (model === "dbb-sd2.5-v2") {
     return { ...common, images: 30, videos: 10, audios: 10, durations: range(4, 30), resolutions: ["480p", "720p"], _sdVersion: "sd25" };
   }
+  if (SD25_IMAGE_AUDIO_MODELS.includes(model)) {
+    return { ...common, images: 30, videos: 0, audios: 10, durations: range(4, 30), resolutions: ["480p", "720p"], _sdVersion: "sd25" };
+  }
   if (["ld-sd2.5-v1", "lg-sd2.5-v1"].includes(model)) {
     return { ...common, images: 30, videos: 10, audios: 10, durations: range(4, 30), resolutions: ["480p", "720p", "1080p"], _sdVersion: "sd25" };
   }
@@ -222,12 +228,13 @@ export function lwaigcCapability(modelName) {
   };
 }
 
-/** 仅适配有明确文档的 LG SD2.5 V2，不猜测其他通道的分辨率。 */
+/** 只校验已接入显式清晰度校验的通道，其他模型保留原行为。 */
 export function lwaigcSelectedResolution(model, value) {
-  if (model !== "lg-sd2.5-v2") return value;
+  if (model !== "lg-sd2.5-v2" && !SD25_IMAGE_AUDIO_MODELS.includes(model)) return null;
+  const allowed = lwaigcCapability(model).resolutions;
   const resolution = String(value || "").trim().toLowerCase();
-  if (!lwaigcCapability(model).resolutions.includes(resolution)) {
-    throw Object.assign(new Error(`${model} 需要选择分辨率：480p、720p、1080p 或 4k`), { status: 400 });
+  if (!allowed.includes(resolution)) {
+    throw Object.assign(new Error(`${model} 需要选择分辨率：${allowed.slice(0, -1).join("、")} 或 ${allowed.at(-1)}`), { status: 400 });
   }
   return resolution;
 }
@@ -262,7 +269,8 @@ export function lwaigcVideoPayload(model, input, clientTaskId) {
   }
 
   payload.aspect_ratio = input.aspectRatio;
-  if (model === "lg-sd2.5-v2") payload.resolution = lwaigcSelectedResolution(model, input.resolution);
+  const selectedResolution = lwaigcSelectedResolution(model, input.resolution);
+  if (selectedResolution !== null) payload.resolution = selectedResolution;
   if (["mg-sd431-mini", "mg-sd431-fast", "mg-sd431-Pro", "dbb-sd2.5-v2", "ld-sd2.5-v1", "ld-sd2.5-v3", "lg-sd2.5-v1"].includes(model)) {
     payload.resolution = input.resolution;
   }
@@ -304,6 +312,9 @@ export function lwaigcPromptIssue(model, prompt) {
   const length = String(prompt || "").length;
   if (model === "wf-sd2.0-v2" && length > 2500) {
     return `${model} 提示词最多 2500 字，当前为 ${length} 字`;
+  }
+  if (model === "hy-sd2.5-v3" && length > 8000) {
+    return `${model} 提示词最多 8000 字，当前为 ${length} 字`;
   }
   return "";
 }

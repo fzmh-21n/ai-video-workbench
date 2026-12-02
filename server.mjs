@@ -2899,8 +2899,8 @@ app.post("/api/tasks", upload.array("references", 50), async (req, res, next) =>
     if (!Array.isArray(meta) || meta.length > 50) throw httpError(400, "参考素材数量无效");
     const requestedDuration = safeNumber(req.body.duration, 5, 1, config.adapter === "baoju" ? 600 : 60);
     validateLwaigcLimits(config, meta, requestedDuration);
-    // 在素材上传前拒绝缺失／无效的 V2 清晰度，避免悄悄改成 720p 或遗漏 resolution。
-    const lwaigcResolution = config.adapter === "lwaigc" && config.model === "lg-sd2.5-v2"
+    // 已适配的多档模型在素材上传前校验清晰度，不自动换档。
+    const lwaigcResolution = config.adapter === "lwaigc"
       ? lwaigcSelectedResolution(config.model, req.body.resolution)
       : null;
     validateMeaiccLimits(config, meta, requestedDuration);

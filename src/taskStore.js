@@ -1,8 +1,9 @@
 import { archivedUselessTask, uselessTaskBatches } from "./uselessBatches.js";
 import { mergeSubmissionRecord, submissionRecord } from "./submissionRecords.js";
+import { mergeTaskPricing } from "./costAnalytics.js";
 
 const DB_NAME = "ai-video-workbench";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE_NAME = "tasks";
 const SUBMISSION_STORE_NAME = "submission_records";
 const HISTORY_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -51,12 +52,19 @@ export function openTaskDatabase() {
           const task = cursor.value;
           if (event.oldVersion < 2) putSubmissionRecord(request.transaction, task);
           else {
-            // v2 -> v3: enrich only missing pricing evidence; never overwrite ledger status/timestamps.
+            // Recover only missing submission evidence, never infer old prices or overwrite ledger facts.
             const existing = records.get(task.id);
             existing.onsuccess = () => {
               const recovered = submissionRecord(task);
               if (!existing.result) records.put(recovered);
-              else if (!existing.result.resolution && recovered.resolution) records.put({ ...existing.result, resolution: recovered.resolution });
+              else {
+                const enriched = { ...existing.result };
+                let changed = false;
+                for (const field of ["resolution", "submittedSeconds", "costUnitPrice", "costBillingUnit", "costPriceRecordedAtMs"]) {
+                  if (enriched[field] == null && recovered[field] != null) { enriched[field] = recovered[field]; changed = true; }
+                }
+                if (changed) records.put(enriched);
+              }
             };
           }
           cursor.continue();
@@ -108,6 +116,7 @@ function putTaskRecord(transaction, task) {
 }
 
 export function mergeTaskDownloadState(stored, update) {
+  update = mergeTaskPricing(stored, update);
   const validTime = (value) => Number.isFinite(value) && value > 0 ? value : 0;
   const downloadedAtMs = Math.max(
     stored?.id === update?.id ? validTime(stored?.downloadedAtMs) : 0,

@@ -26,6 +26,7 @@ function context(projectAssets = assets) {
   const notices = [];
   let sequence = 0;
   const ctx = vm.createContext({
+    loadCostSettings: () => ({}),
     projectAssets, prompt, references: [], referenceCounts: { image: 0, audio: 0, video: 0 },
     activeProfile: profile, profiles: [profile], capability, capabilityFor: () => capability,
     duration: 15, resolution: "720p", ratio: "16:9", seed: "", quantity: 1, syncAudio: true,

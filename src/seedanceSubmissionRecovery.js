@@ -1,3 +1,5 @@
+import { PANDA626_BASE_URL } from "./seedanceVideoCatalog.js";
+
 export function seedanceSubmissionKey(item) {
   return String(item?.lastSubmission?.idempotencyKey || item?.error?.match(/幂等编号：([0-9a-f-]{36})/i)?.[1] || "");
 }
@@ -41,7 +43,18 @@ export function matchSeedanceSubmission(submission, tasks) {
     for (const name of ["duration", "resolution", "ratio"]) {
       if (parameters[name] != null && String(parameters[name]) !== String(request.parameters?.[name])) return false;
     }
-    if (task.input?.media && JSON.stringify(task.input.media) !== JSON.stringify(request.input.media || [])) return false;
+    if (task.input?.media) {
+      let expected = request.input.media || [];
+      let reported = task.input.media;
+      if (submission.baseUrl === PANDA626_BASE_URL && Array.isArray(reported)
+        && expected.some((item) => item?.type === "reference_voice" && item.name)) {
+        // Panda history can omit the display name. URLs and reference order still need to match.
+        const audioUrl = (item) => item?.type === "reference_voice" ? { type: item.type, url: item.url } : item;
+        expected = expected.map(audioUrl);
+        reported = reported.map(audioUrl);
+      }
+      if (JSON.stringify(reported) !== JSON.stringify(expected)) return false;
+    }
     return true;
   });
   if (matches.length !== 1) return { reason: matches.length ? "有多个相同请求的后台任务，不能猜测关联" : "后台未找到唯一对应任务，仍需核实；未重新提交" };

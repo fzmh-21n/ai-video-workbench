@@ -33,6 +33,7 @@ function context(single = false, images = 30) {
   const notices = [];
   let sequence = 0;
   const ctx = vm.createContext({
+    loadCostSettings: () => ({}),
     projectAssets, references: single && images === 30 ? manual : [], prompt, reindex, reconcileBatchReferenceTags,
     imageReferenceIssues, batchImageReferenceIssues, internalizeProjectAliases, normalizeImageReferenceBindings, planProjectReferences,
     readMediaDuration: async () => null, uid: (prefix) => `${prefix}-${++sequence}`,

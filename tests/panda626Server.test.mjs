@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import vm from "node:vm";
 import { readFileSync } from "node:fs";
+import crypto from "node:crypto";
 import path from "node:path";
 import * as catalog from "../src/seedanceVideoCatalog.js";
-import { mediaUploadMode, requiresProviderAssetUpload } from "../src/uploadPolicy.js";
+import * as cosStorage from "../src/cosStorage.js";
+import * as uploadPolicy from "../src/uploadPolicy.js";
 import { directTaskContentPaths, shouldRejectUnfinishedVideo } from "../src/taskContent.js";
 import { normalizedTaskProgress } from "../src/taskProgress.js";
 import { taskFailureDetails } from "../src/upstreamTaskFailure.js";
@@ -29,7 +31,7 @@ function sandbox(overrides = {}) {
   let now = Date.now();
   class MockDate extends Date { static now() { return now; } }
   const context = vm.createContext({
-    ...catalog, ...recovery, FormData, Blob, Buffer, URL, Number, String, Date: MockDate, Promise, Map, path,
+    ...catalog, ...recovery, ...uploadPolicy, FormData, Blob, Buffer, URL, Number, String, Date: MockDate, Promise, Map, path,
     crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000001" }, dataDir: "mock-data",
     appendFileSync: (_path, record) => journal.push(JSON.parse(record)),
     apiKeyFingerprint: () => "mock-fingerprint", authHeaders: (provider, extra = {}) => ({ Authorization: `Bearer ${provider.apiKey}`, ...extra }),
@@ -37,7 +39,7 @@ function sandbox(overrides = {}) {
     setTimeout: (resolve, delay) => { delays.push(delay); now += delay; resolve(); },
     normalizeApiKey: (value) => String(value || "").trim(),
     baseUrl: (value) => new URL(value).origin, publicUrl: (value) => new URL(value),
-    fileBytes: (file) => file.buffer, cosConfig: () => null, mediaUploadMode, requiresProviderAssetUpload,
+    fileBytes: (file) => file.buffer, cosConfig: () => null,
     writeDiagnostic: () => {}, signedUrlExpiresAt: () => null,
     normalizedTaskProgress, taskFailureDetails, completedVideoUrls: new Map(), ...overrides,
   });
@@ -314,13 +316,256 @@ test("polling distinguishes final failure from success and caches only real resu
   assert.equal(state.context.completedVideoUrls.size, 1);
 });
 
+const waveBytes = Buffer.from(
+  "524946462800000057415645666d74201000000001000100401f0000803e000002001000646174610400000001000200",
+  "hex",
+);
+const pandaAudioFile = { buffer: waveBytes, originalname: "声音1.mp3", mimetype: "audio/mpeg" };
+const pandaAudio = { kind: "audio", name: pandaAudioFile.originalname, tag: "@Audio1" };
+const oldAudioUrl = "https://tmpfiles.org/dl/1234/voice.mp3";
+const pandaImageUrl = "https://panda626.com/api/uploaded-image/preview.png";
+const storage = { bucket: "private-bucket-1234567890", region: "ap-guangzhou", secretId: "cos-test-id", secretKey: "cos-test-key" };
+const cosOrigin = new URL(cosStorage.cosPublicUrl(storage, "probe")).origin;
+
+function pandaAudioRoutes({ provider = config, cosEnabled = true, probeResponse } = {}) {
+  const handlers = new Map();
+  const objects = new Map();
+  const cosCalls = [];
+  const probes = [];
+  const providerPosts = [];
+  const imageUploads = [];
+  const temporaryUploads = [];
+  let now = Date.now();
+  class ClockDate extends Date { static now() { return now; } }
+  class MockCOS {
+    headObject({ Key }, callback) {
+      cosCalls.push({ method: "HEAD", key: Key });
+      queueMicrotask(() => callback(objects.has(Key) ? null : { statusCode: 404 }));
+    }
+    putObject({ Key, Body, ContentType }, callback) {
+      cosCalls.push({ method: "PUT", key: Key, bytes: Body, contentType: ContentType });
+      queueMicrotask(() => {
+        objects.set(Key, { bytes: Body, contentType: ContentType });
+        callback(null);
+      });
+    }
+  }
+  const http = async (value, options = {}) => {
+    const url = new URL(value);
+    if (url.origin === cosOrigin) {
+      const headers = new Headers(options.headers);
+      assert.equal(options.method || "GET", "GET");
+      assert.equal(headers.has("authorization"), false);
+      assert.equal(headers.has("cookie"), false);
+      const range = /^bytes=0-(\d+)$/.exec(headers.get("range") || "");
+      assert.ok(range && Number(range[1]) < 1024, "audio probe must request only the file header");
+      assert.ok(options.signal, "audio direct link probe must have a timeout");
+      probes.push({ url: url.href, redirect: options.redirect });
+      const customResponse = probeResponse?.(url);
+      if (customResponse) return customResponse;
+      const signed = cosStorage.cosSignedReadKey(storage, url.href);
+      if (!signed || signed.expiresAt <= now) return new Response("expired signature", { status: 403 });
+      const object = objects.get(decodeURIComponent(url.pathname.slice(1)));
+      assert.ok(object, "audio probe must refer to an existing COS object");
+      return new Response(object.bytes, { status: 206, headers: {
+        "content-type": object.contentType,
+        "content-range": `bytes 0-${object.bytes.length - 1}/${object.bytes.length}`,
+        "content-length": String(object.bytes.length),
+      } });
+    }
+    if (url.href === config.mediaUploadUrl) {
+      imageUploads.push(options);
+      return response({ url: pandaImageUrl });
+    }
+    if (url.href === `${config.baseUrl}/v1/videos` && options.method === "POST") {
+      providerPosts.push(JSON.parse(options.body));
+      return response({ id: "mock-panda-task", status: "processing" });
+    }
+    assert.fail(`Unexpected HTTP request in Panda audio regression: ${url.origin}${url.pathname}`);
+  };
+  const state = sandbox({
+    ...cosStorage, crypto, Date: ClockDate, COS: MockCOS, AbortSignal,
+    fetch: http, upstream: http,
+    cosConfig: () => cosEnabled ? storage : null,
+    app: { post: (route, _middleware, callback) => handlers.set(route, callback) },
+    upload: { array: () => () => {} }, providerConfig: () => provider,
+    encodeJob: () => "signed-task", isAmbiguousMeaiccSubmission: () => false,
+  });
+  vm.runInContext(
+    section("function safeNumber", "async function importUnmauImage")
+    + section("function imageDataUrl", "function paipuPayload")
+    + section("function signedUrlExpiresAt", "function isFmgoFeimiaoChatModel")
+    + section('app.post("/api/materials",', 'app.get("/api/image-tasks/recent"')
+    + section('app.post("/api/tasks",', 'app.post("/api/tasks/recover"'),
+    state.context,
+  );
+  Object.assign(state.context, {
+    createVideo: state.context.createSeedanceVideo,
+    cleanupFiles: () => {},
+    uploadTemporaryMedia: async (file) => {
+      temporaryUploads.push(file);
+      return oldAudioUrl;
+    },
+  });
+  async function run(route, references, files) {
+    let result;
+    const reply = { status: () => reply, json: (value) => { result = value; } };
+    await handlers.get(route)({
+      files,
+      body: { prompt: input.prompt, duration: "15", referenceMeta: JSON.stringify(references) },
+    }, reply, (caught) => { throw caught; });
+    return result;
+  }
+  return {
+    setTime: (value) => { now = value; },
+    prepare: (references, files = []) => run("/api/materials", references, files),
+    submit: (references, files = []) => run("/api/tasks", references, files),
+    cosCalls, probes, providerPosts, imageUploads, temporaryUploads,
+  };
+}
+
+test("Panda audio preupload uses a shared COS WAV object and hands signed URLs to reference_voice", async () => {
+  const route = pandaAudioRoutes();
+  const sameFile = { ...pandaAudioFile, originalname: "声音副本.wav", mimetype: "audio/wav" };
+  const image = { originalname: "参考.png", mimetype: "image/png", buffer: Buffer.from("PNG") };
+  const { materials } = await route.prepare([
+    { ...pandaAudio, fileIndex: 0, url: oldAudioUrl },
+    { ...pandaAudio, fileIndex: 1, name: sameFile.originalname, tag: "@Audio2" },
+    { kind: "image", fileIndex: 2, name: image.originalname, tag: "@Image1" },
+  ], [pandaAudioFile, sameFile, image]);
+
+  assert.deepEqual(route.cosCalls.map(({ method }) => method), ["HEAD", "PUT"]);
+  const put = route.cosCalls[1];
+  assert.match(put.key, /^workbench\/audio\/[a-f0-9]{64}\.wav$/);
+  assert.match(put.contentType, /^audio\/(?:x-)?wav$/);
+  assert.deepEqual(put.bytes, waveBytes);
+  assert.equal(materials[0].name, pandaAudio.name);
+  assert.equal(materials[0].url, materials[1].url);
+  assert.equal(materials[0].uploadMode, "panda-audio-cos");
+  assert.ok(materials[0].expiresAt > Date.now());
+  assert.equal(materials[2].url, pandaImageUrl);
+  assert.equal(route.temporaryUploads.length, 0);
+  assert.equal(route.imageUploads.length, 1);
+  assert.equal(route.providerPosts.length, 0);
+  const beforeSubmitProbes = route.probes.length;
+
+  await route.submit(materials);
+  assert.equal(route.cosCalls.length, 2);
+  assert.ok(route.probes.length > beforeSubmitProbes, "cached audio must still be checked before submitting");
+  assert.deepEqual(route.providerPosts[0].input.media, [
+    { type: "reference_voice", url: materials[0].url, name: pandaAudio.name },
+    { type: "reference_voice", url: materials[1].url, name: sameFile.originalname },
+    { type: "reference_image", url: pandaImageUrl },
+  ]);
+});
+
+test("Panda refreshes an expired signed URL for the same COS object without uploading again", async () => {
+  const route = pandaAudioRoutes();
+  const { materials: [prepared] } = await route.prepare([{ ...pandaAudio, fileIndex: 0 }], [pandaAudioFile]);
+  route.setTime(prepared.expiresAt + 1_000);
+  await route.submit([prepared]);
+  const [{ url: refreshed, type, name }] = route.providerPosts[0].input.media;
+  assert.equal(type, "reference_voice");
+  assert.equal(name, pandaAudio.name);
+  assert.notEqual(refreshed, prepared.url);
+  assert.equal(new URL(refreshed).pathname, new URL(prepared.url).pathname);
+  assert.equal(route.probes.at(-1).url, refreshed);
+  assert.deepEqual(route.cosCalls.map(({ method }) => method), ["HEAD", "PUT"]);
+});
+
+test("Panda updates a previously cached URL rejected by COS without uploading again", async () => {
+  const start = Date.now();
+  let rejectedUrl;
+  const route = pandaAudioRoutes({
+    probeResponse: (url) => url.href === rejectedUrl ? new Response("signature rejected", { status: 403 }) : undefined,
+  });
+  route.setTime(start);
+  const { materials: [prepared] } = await route.prepare([{ ...pandaAudio, fileIndex: 0 }], [pandaAudioFile]);
+  rejectedUrl = prepared.url;
+  route.setTime(start + 2_000);
+  await route.submit([prepared]);
+  const [{ url: refreshed }] = route.providerPosts[0].input.media;
+  assert.notEqual(refreshed, rejectedUrl);
+  assert.equal(new URL(refreshed).pathname, new URL(rejectedUrl).pathname);
+  assert.deepEqual(route.probes.slice(-2).map(({ url }) => url), [rejectedUrl, refreshed]);
+  assert.deepEqual(route.cosCalls.map(({ method }) => method), ["HEAD", "PUT"]);
+});
+
+test("Panda does not refresh a tampered link even if it points at a real COS audio object", async () => {
+  const route = pandaAudioRoutes();
+  const { materials: [prepared] } = await route.prepare([{ ...pandaAudio, fileIndex: 0 }], [pandaAudioFile]);
+  const tamperedUrl = new URL(prepared.url);
+  tamperedUrl.searchParams.set("q-signature", "0".repeat(40));
+  const beforeSubmitProbes = route.probes.length;
+  await assert.rejects(route.submit([{ ...prepared, url: tamperedUrl.href }]), (caught) => (
+    caught.message.includes(pandaAudio.name) && !caught.submissionUnknown
+  ));
+  assert.equal(route.probes.length, beforeSubmitProbes);
+  assert.equal(route.providerPosts.length, 0);
+  assert.deepEqual(route.cosCalls.map(({ method }) => method), ["HEAD", "PUT"]);
+});
+
+for (const [kind, probeResponse] of [
+  ["redirect to a page", () => Response.redirect("https://landing.example/voice", 302)],
+  ["HTML despite HTTP 200", () => new Response("<html>file unavailable</html>", { headers: { "content-type": "text/html" } })],
+  ["HTML disguised as audio", () => new Response("<html>file unavailable</html>", { headers: { "content-type": "audio/wav" } })],
+  ["audio bytes with wrong content type", () => new Response(waveBytes, { headers: { "content-type": "text/html" } })],
+]) {
+  test(`Panda rejects ${kind} before paid submission and does not fall back`, async () => {
+    const route = pandaAudioRoutes({ probeResponse });
+    await assert.rejects(route.submit([{ ...pandaAudio, fileIndex: 0 }], [pandaAudioFile]), (caught) => (
+      caught.message.includes(pandaAudio.name) && caught.message.includes("未提交生成") && !caught.submissionUnknown
+    ));
+    assert.equal(route.probes.length, 1);
+    assert.ok(["manual", "error"].includes(route.probes[0].redirect), "the signed link must not follow a redirect");
+    assert.equal(route.providerPosts.length, 0);
+    assert.equal(route.temporaryUploads.length, 0);
+  });
+}
+
+test("Panda rejects a legacy audio link without its local file and requires COS for local audio", async () => {
+  const route = pandaAudioRoutes();
+  await assert.rejects(route.submit([{ ...pandaAudio, url: oldAudioUrl }]), (caught) => caught.message.includes(pandaAudio.name));
+  assert.equal(route.probes.length, 0);
+  assert.equal(route.cosCalls.length, 0);
+  assert.equal(route.providerPosts.length, 0);
+  const unconfigured = pandaAudioRoutes({ cosEnabled: false });
+  await assert.rejects(unconfigured.submit([{ ...pandaAudio, fileIndex: 0 }], [pandaAudioFile]), (caught) => (
+    caught.message.includes(pandaAudio.name) && caught.message.includes("COS")
+  ));
+  assert.equal(unconfigured.temporaryUploads.length, 0);
+  assert.equal(unconfigured.providerPosts.length, 0);
+});
+
+test("Panda video, legacy 772808 audio, and another COS relay retain their upload paths", async () => {
+  const panda = pandaAudioRoutes();
+  const video = { buffer: Buffer.from("video"), originalname: "参考.mp4", mimetype: "video/mp4" };
+  const result = await panda.prepare([{ kind: "video", fileIndex: 0, name: video.originalname }], [video]);
+  assert.equal(result.materials[0].url, oldAudioUrl);
+  assert.equal(panda.temporaryUploads.length, 1);
+  assert.equal(panda.cosCalls.length, 0);
+  const legacy = pandaAudioRoutes({ provider: {
+    ...config, baseUrl: "https://772808.xyz", mediaUploadUrl: "https://772808.xyz/v1/uploads/images",
+  } });
+  const original = await legacy.prepare([{ ...pandaAudio, fileIndex: 0 }], [pandaAudioFile]);
+  assert.equal(original.materials[0].url, oldAudioUrl);
+  assert.equal(legacy.temporaryUploads.length, 1);
+  assert.equal(legacy.cosCalls.length, 0);
+  const other = pandaAudioRoutes({ provider: { ...config, adapter: "newapi", baseUrl: "https://relay.example", mediaUploadUrl: "" } });
+  const shared = await other.prepare([{ ...pandaAudio, fileIndex: 0 }], [pandaAudioFile]);
+  assert.match(new URL(shared.materials[0].url).pathname, /\.mp3$/);
+  assert.equal(new URL(shared.materials[0].url).search, "");
+  assert.equal(other.cosCalls[1].contentType, "audio/mpeg");
+  assert.equal(other.probes.length, 0);
+});
+
 test("image multipart uses file and originalName, reads top-level URL and rejects over 8 MiB before upload", async () => {
   const calls = [];
   const state = sandbox({ upstream: async (url, options) => {
     calls.push([url, options]);
     return response({ url: "https://panda626.com/api/uploaded-image/uploads/image.png", data: { url: "https://wrong.example/image.png" } });
   } });
-  vm.runInContext(section("async function uploadMedia", "async function importUnmauImage"), state.context);
+  vm.runInContext(section("function isPandaAudio", "async function importUnmauImage"), state.context);
   const file = { buffer: Buffer.from("mock PNG"), originalname: "参考.png", mimetype: "image/png" };
   const url = await state.context.uploadMedia(config, file, { kind: "image" });
   assert.equal(url, "https://panda626.com/api/uploaded-image/uploads/image.png");
@@ -343,7 +588,7 @@ test("Panda upload 429 waits Retry-After and retries multipart without invented 
       ? response({ error: { code: "rate_limit_exceeded", message: "wait" } }, 429, { "Retry-After": "25" })
       : response({ url: "https://panda626.com/api/uploaded-image/uploads/image.png" });
   } });
-  vm.runInContext(section("async function uploadMedia", "async function importUnmauImage"), state.context);
+  vm.runInContext(section("function isPandaAudio", "async function importUnmauImage"), state.context);
   await state.context.uploadMedia(config, { buffer: Buffer.from("PNG"), originalname: "参考.png", mimetype: "image/png" }, { kind: "image" });
   assert.equal(calls.length, 2);
   assert.equal(calls[0][1].body, calls[1][1].body);

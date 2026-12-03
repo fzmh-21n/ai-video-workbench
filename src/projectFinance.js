@@ -1,5 +1,5 @@
 import { modelSubmissionStats } from "./submissionAnalytics.js";
-import { resolvedTaskPrice, taskEstimatedCost } from "./costAnalytics.js";
+import { resolvedTaskPrice } from "./costAnalytics.js";
 
 export const PROJECT_FINANCE_KEY = "video-workbench-project-finance-v1";
 
@@ -137,10 +137,6 @@ function projectMatches(projectName, target) {
   return target === "all" || (text(projectName) || "未归类") === target;
 }
 
-function settingHasPrice(settings, record) {
-  return resolvedTaskPrice(record, settings).priced;
-}
-
 export function projectFinanceSummary(tasks, settings, entries, { projectName = "all", month = "" } = {}) {
   const selectedMonth = month ? validateMonth(month) : "";
   let incomeCents = 0;
@@ -158,7 +154,7 @@ export function projectFinanceSummary(tasks, settings, entries, { projectName = 
     else manualCostCents += normalized.amountCents;
   }
 
-  let apiCostCents = 0;
+  let apiCost = 0;
   let unpricedTasks = 0;
   let undatedTasks = 0;
   const records = modelSubmissionStats(tasks || []).flatMap((group) => group.records || []);
@@ -169,12 +165,14 @@ export function projectFinanceSummary(tasks, settings, entries, { projectName = 
       undatedTasks += 1;
       if (selectedMonth) continue;
     } else if (selectedMonth && recordMonth !== selectedMonth) continue;
-    if (!settingHasPrice(settings, record)) {
+    const price = resolvedTaskPrice(record, settings);
+    if (!price.priced) {
       unpricedTasks += 1;
       continue;
     }
-    apiCostCents += centsFromNumber(taskEstimatedCost(record, settings));
+    apiCost += price.amount;
   }
+  const apiCostCents = centsFromNumber(apiCost);
   const totalCostCents = manualCostCents + apiCostCents;
   return {
     incomeCents,

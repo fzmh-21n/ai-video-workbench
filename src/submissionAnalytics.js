@@ -1,5 +1,5 @@
 import { recordedTaskResolution } from "./taskResolution.js";
-import { modelPriceKey } from "./costAnalytics.js";
+import { mergeTaskPricing, modelPriceKey, recordedTaskSeconds } from "./costAnalytics.js";
 
 function decodedJob(id) {
   try {
@@ -35,6 +35,10 @@ function normalizedRecord(task) {
     providerName: String(task.providerName || "历史中转站"),
     model: String(job?.model || task.model || "未知模型"),
     resolution: recordedTaskResolution(task),
+    submittedSeconds: recordedTaskSeconds(task),
+    costUnitPrice: task.costUnitPrice,
+    costBillingUnit: task.costBillingUnit,
+    costPriceRecordedAtMs: task.costPriceRecordedAtMs,
     projectName: String(task.projectName || "未归类"),
     batchTitle: String(task.batchTitle || "").trim().replace(/\.txt$/i, ""),
     batchSection: Number(task.batchSection) || 0,
@@ -66,10 +70,11 @@ export function modelSubmissionStats(tasks, { projectName = "all", from = "", to
     const resolution = old?.resolution || record.resolution || "";
     const createdAtMs = old?.createdAtMs
       ? Math.min(old.createdAtMs, record.createdAtMs || old.createdAtMs) : record.createdAtMs;
+    const pricing = mergeTaskPricing(old, record);
     if (!old || (record.updatedAtMs > old.updatedAtMs)
       || (record.updatedAtMs === old.updatedAtMs && terminal(record) && !terminal(old))) {
-      unique.set(record.identity, { ...record, resolution, createdAtMs });
-    } else if (createdAtMs !== old.createdAtMs || resolution !== old.resolution) unique.set(record.identity, { ...old, resolution, createdAtMs });
+      unique.set(record.identity, { ...pricing, resolution, createdAtMs });
+    } else unique.set(record.identity, { ...mergeTaskPricing(pricing, old), resolution, createdAtMs });
   }
   const seenSections = new Set();
   const groups = new Map();

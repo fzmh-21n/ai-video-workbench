@@ -76,6 +76,8 @@ import {
 } from "./fixedContentStore.js";
 import { reusableAssetFor, taskReuseSnapshot } from "./taskReuse.js";
 import { regeneratedTaskRecord, reviewedTask } from "./taskRegeneration.js";
+import { trimPromptStatistics } from "./promptTrim.js";
+import { applyCostRatePatch, COST_RATE_PATCH_TYPE, loadCostSettings, saveCostSettings, withTaskCostSnapshot } from "./costAnalytics.js";
 import { isTaskCancellable, manuallyCancelledTask } from "./taskCancellation.js";
 import {
   filesFromProjectDirectory,
@@ -1582,6 +1584,7 @@ function Workbench({ onImageMode, onFaceMode, onTextMode, onLogout, onAuthExpire
     );
     const requestId = uid("single-submit");
     const submitStartedAt = performance.now();
+    const costSettings = loadCostSettings();
     recordDiagnostic({
       adapter: activeProfile.adapter,
       providerName: activeProfile.name,
@@ -1671,7 +1674,7 @@ function Workbench({ onImageMode, onFaceMode, onTextMode, onLogout, onAuthExpire
           createdAtMs: createdAtMs + index,
           nextPollAt: createdAtMs + pollDelayForAdapter(activeProfile.adapter),
         }));
-      await putTasks(taskRecords);
+      await putTasks(taskRecords.map((record) => withTaskCostSnapshot(record, costSettings)));
       setPage(1);
       setTaskStatusFilter("all");
       setTaskProjectFilter("all");
@@ -2155,6 +2158,7 @@ function Workbench({ onImageMode, onFaceMode, onTextMode, onLogout, onAuthExpire
 
     const requestId = uid("task-regeneration");
     const submitStartedAt = performance.now();
+    const costSettings = loadCostSettings();
     setRegeneratingTaskId(task.id);
     setNotice("正在按原参数重新提交，旧视频会继续保留…");
     recordDiagnostic({
@@ -2252,7 +2256,7 @@ function Workbench({ onImageMode, onFaceMode, onTextMode, onLogout, onAuthExpire
         nextPollAt: createdAtMs + pollDelayForAdapter(submissionProfile.adapter),
         index,
       }));
-      await putTasks(taskRecords);
+      await putTasks(taskRecords.map((record) => withTaskCostSnapshot(record, costSettings)));
       setPage(1);
       setTaskStatusFilter("all");
       setTaskProjectFilter(activeTaskProject || UNCLASSIFIED_PROJECT);
@@ -2459,6 +2463,14 @@ function Workbench({ onImageMode, onFaceMode, onTextMode, onLogout, onAuthExpire
     if (!file) return;
     try {
       const parsed = JSON.parse(await file.text());
+      if (parsed?.type === COST_RATE_PATCH_TYPE) {
+        applyCostRatePatch(loadCostSettings(), parsed);
+        const details = parsed.rates.map((rate) => `${rate.projectName} · ${rate.model}${rate.resolution ? ` · ${rate.resolution}` : ""}：¥${rate.unitPrice}/${rate.billingUnit === "second" ? "秒" : "条"}（${rate.effectiveAt || "现价"}）`).join("\n");
+        if (!window.confirm(`确认应用这些项目价格？不会覆盖任务、下载状态或其他模型。\n\n${details}`)) return;
+        saveCostSettings(applyCostRatePatch(loadCostSettings(), parsed));
+        setNotice(`已应用 ${parsed.rates.length} 项项目价格，只更新成本设置，任务和下载标记未改动`);
+        return;
+      }
       const imported = Array.isArray(parsed) ? parsed : parsed?.tasks;
       if (!Array.isArray(imported) || imported.some((task) => !task?.id))
         throw new Error("任务备份文件格式无效");
@@ -2669,7 +2681,13 @@ function Workbench({ onImageMode, onFaceMode, onTextMode, onLogout, onAuthExpire
                 </div>
               )}
             </div>
-            <div className="character-count">{prompt.length} 字</div>
+            <div className="character-count"><button type="button" disabled={submitting} onClick={() => {
+              const result = trimPromptStatistics(prompt);
+              if (!result.removed) return setNotice("未找到【负面避坑】之后的【台词总字数】，提示词未修改");
+              setPrompt(result.prompt);
+              setMention(null);
+              setNotice(`已删除 ${result.removed} 字符，保留【负面避坑】及前文；剩余 ${Array.from(result.prompt).length} 字符，仍需核对模型长度限制`);
+            }}>一键减字数</button> {prompt.length} 字</div>
 
             <div className="section-heading">
               <div>

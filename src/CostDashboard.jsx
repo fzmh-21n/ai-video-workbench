@@ -30,7 +30,7 @@ import RevenueChart from "./RevenueChart.jsx";
 import CostTrendChart from "./CostTrendChart.jsx";
 import DramaTrafficPanel from "./DramaTrafficPanel.jsx";
 import ResolutionPriceFields from "./ResolutionPriceFields.jsx";
-import { isResolutionPricedModel, resolvedTaskPrice, withCostUnitPrice } from "./costAnalytics.js";
+import { defaultBillingUnit, isResolutionPricedModel, projectCostEntry, projectPricingAudit, resolvedTaskPrice, withCostBillingUnit, withCostUnitPrice } from "./costAnalytics.js";
 import { formatPlayCount, summarizeDramaPlays } from "./dramaTraffic.js";
 import { loadHongguoPlays } from "./projectFinance.js";
 
@@ -72,6 +72,9 @@ export default function CostDashboard({ activeProfileId, modelOptions, onClose, 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [projectFilter, setProjectFilter] = useState("all");
+  const [pricingDate, setPricingDate] = useState("");
+  const [pricingTime, setPricingTime] = useState("");
+  const effectivePriceDate = pricingDate && pricingTime ? `${pricingDate}T${pricingTime}:00+08:00` : pricingDate;
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
   const [refreshVersion, setRefreshVersion] = useState(0);
@@ -127,7 +130,8 @@ export default function CostDashboard({ activeProfileId, modelOptions, onClose, 
 
   function updateSetting(profileId, model, patch) {
     const key = modelPriceKey(profileId, model);
-    setSettings((current) => {
+    setSettings(() => {
+      const current = loadCostSettings();
       const next = { ...current, [key]: { ...(current[key] || {}), ...patch } };
       saveCostSettings(next);
       return next;
@@ -145,20 +149,36 @@ export default function CostDashboard({ activeProfileId, modelOptions, onClose, 
       || item.model.toLowerCase().includes(modelQuery.trim().toLowerCase()))
   )), [knownModels, providerFilter, modelQuery, profiles]);
   function updatePrice(profileId, model, value, resolution = "") {
-    setSettings((current) => {
-      const next = withCostUnitPrice(current, profileId, model, value, resolution);
+    if (projectFilter === "all") return;
+    setSettings(() => {
+      const next = withCostUnitPrice(loadCostSettings(), profileId, model, value, resolution, projectFilter, effectivePriceDate);
+      saveCostSettings(next);
+      return next;
+    });
+  }
+  function updateBillingUnit(profileId, model, value) {
+    if (projectFilter === "all") return;
+    const entry = projectCostEntry(settings, projectFilter, profileId, model, effectivePriceDate);
+    if ([entry.unitPrice, ...Object.values(entry.resolutionPrices || {})].some((price) => price != null && price !== "")
+      && !window.confirm("更改计费方式将清空这里的旧单价，请按新单位重新填写。已锁价任务不受影响。继续吗？")) return;
+    setSettings(() => {
+      const next = withCostBillingUnit(loadCostSettings(), profileId, model, value, projectFilter, effectivePriceDate);
       saveCostSettings(next);
       return next;
     });
   }
   const favorites = knownModels.filter((item) => settings[modelPriceKey(item.profileId, item.model)]?.favorite);
   const costTasks = useMemo(() => modelSubmissionStats(tasks).flatMap((item) => item.records), [tasks]);
+  const pricingAudit = useMemo(() => projectPricingAudit(costTasks, settings), [costTasks, settings]);
+  const pendingPricing = pricingAudit.filter((row) => (row.unverified || row.missingSeconds)
+    && (projectFilter === "all" || row.projectName === projectFilter));
+  const selectedCostTasks = costTasks.filter((task) => projectFilter === "all" || task.projectName === projectFilter);
   const unknownResolutionCount = costTasks.filter((task) => task.status === "completed" && isResolutionPricedModel(task.model)
     && (projectFilter === "all" || task.projectName === projectFilter) && !resolvedTaskPrice(task, settings).resolution).length;
-  const series = costSeries(costTasks, settings, period, PERIODS[period].count);
-  const today = currentCostSummary(costTasks, settings, "day");
-  const week = currentCostSummary(costTasks, settings, "week");
-  const month = currentCostSummary(costTasks, settings, "month");
+  const series = costSeries(selectedCostTasks, settings, period, PERIODS[period].count);
+  const today = currentCostSummary(selectedCostTasks, settings, "day");
+  const week = currentCostSummary(selectedCostTasks, settings, "week");
+  const month = currentCostSummary(selectedCostTasks, settings, "month");
   const projects = useMemo(() => [...new Set(tasks.map((task) => task.projectName || "未归类"))]
     .concat(["未归类"], projectNames || [], financeEntries.map((entry) => entry.projectName))
     .filter(Boolean)
@@ -237,7 +257,7 @@ export default function CostDashboard({ activeProfileId, modelOptions, onClose, 
   const visibleColumns = SUBMISSION_COLUMNS.filter((column) => column.always || showAllColumns
     || submissionGroups.some((item) => Number(item[column.key]) !== 0));
   const hiddenColumnCount = SUBMISSION_COLUMNS.length - visibleColumns.length;
-  const refresh = () => setRefreshVersion((value) => value + 1);
+  const refresh = () => { setSettings(loadCostSettings()); setRefreshVersion((value) => value + 1); };
   const todayMonth = financeMonthKey();
   const todayText = new Date().toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" }).replace(/\//g, "-");
   const revenueChart = useMemo(() => {
@@ -287,7 +307,7 @@ export default function CostDashboard({ activeProfileId, modelOptions, onClose, 
             <div className="cost-section-head">
               <div><span className="cost-section-kicker">总览</span><h3>截至 {todayText} · 所有月份累计</h3></div>
               <div className="cost-section-tools">
-                <label><span>项目范围</span><select aria-label="统计项目" value={projectFilter} onChange={(event) => setProjectFilter(event.target.value)}><option value="all">全部项目</option>{projects.map((name) => <option key={name} value={name}>{name}</option>)}</select></label>
+                <label><span>项目范围</span><select aria-label="统计项目" value={projectFilter} onChange={(event) => { setProjectFilter(event.target.value); setPricingDate(""); setPricingTime(""); }}><option value="all">全部项目</option>{projects.map((name) => <option key={name} value={name}>{name}</option>)}</select></label>
                 <button className="cost-tabs-refresh" onClick={refresh} title="重新读取本机任务记录、账本和播放量">刷新统计</button>
               </div>
             </div>
@@ -299,6 +319,11 @@ export default function CostDashboard({ activeProfileId, modelOptions, onClose, 
             </div>
 
             {unknownResolutionCount > 0 && <p className="cost-hint">当前项目范围有 {unknownResolutionCount} 条 lg-sd2.5-v2 已完成历史任务未记录分辨率，按模型通用价估算（未设置通用价则暂不计）；未将其认定为 720p。</p>}
+            {pendingPricing.length > 0 && <details className="cost-hint"><summary>价格或时长待核实：{pendingPricing.reduce((sum, row) => sum + row.unverified, 0)} 条已完成任务。现价不能作为旧账凭据。</summary>
+              <p>旧价未核实的仍显示估算，不当作实际成本。请在「模型单价设置」选择项目、填写历史生效日期和核实后的单价。按秒任务缺少提交时长时暂不计入成本。</p>
+              {pendingPricing.map((row, index) => <p key={index}>{row.projectName} · {row.providerName} · {row.model} · {row.resolution || "分辨率未记录"}：共 {row.count} 条，旧价待核实 {row.unverified} 条{row.missingSeconds ? `，缺少时长 ${row.missingSeconds} 条` : ""}{row.firstSubmittedAtMs ? `；提交范围 ${new Date(row.firstSubmittedAtMs).toLocaleDateString()}—${new Date(row.lastSubmittedAtMs).toLocaleDateString()}` : ""}</p>)}
+              <button onClick={() => downloadBlob(new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), rows: pricingAudit }, null, 2)], { type: "application/json" }), "工作台-项目历史价格核对.json")}>导出全部项目价格核对清单</button>
+            </details>}
             <div className="revenue-card" aria-label="收益曲线">
               <div className="revenue-head">
                 <div>
@@ -367,32 +392,38 @@ export default function CostDashboard({ activeProfileId, modelOptions, onClose, 
 
           </section>}
           {openModules.includes("prices") && <section className="cost-module" aria-label="模型单价设置">
-            <div className="cost-table-toolbar cost-module-head"><h3>模型单价设置 <small>按每个成功视频计算，设置自动保存在本机</small></h3><div><details className="cost-info cost-info-right"><summary>说明</summary><div><p>预计成本只统计已完成任务，逐条按已记录的分辨率匹配单价；未设分辨率价格则沿用模型通用价。如果某家中转失败也扣费，请以中转账单为准。</p></div></details></div></div>
+            <div className="cost-table-toolbar cost-module-head"><h3>模型单价设置 <small>仅修改所选项目，自动保存在本机</small></h3><div><details className="cost-info cost-info-right"><summary>说明</summary><div><p>各项目价格与计费方式独立。按条＝每条单价，按秒＝每秒单价×提交时长。已锁价任务保留当时价格；未锁价历史任务按本项目设置估算，填写前请核实。失败是否退款以中转账单为准。</p></div></details></div></div>
+            <p className="cost-hint">{projectFilter === "all" ? "请先在上方「项目范围」选择具体项目，不能批量修改所有项目的价格。" : `当前只修改「${projectFilter}」，不会联动其他项目。`}</p>
             <div className="cost-filterbar">
               <label><span>中转站</span><select value={providerFilter} onChange={(event) => setProviderFilter(event.target.value)}><option value="all">全部中转站</option>{providers.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>
               <label className="cost-filter-grow"><span>模型</span><input value={modelQuery} onChange={(event) => setModelQuery(event.target.value)} placeholder="搜索模型名称" /></label>
+              {projectFilter !== "all" && <label><span>历史生效日期（留空设置现价）</span><input type="date" value={pricingDate} onChange={(event) => setPricingDate(event.target.value)} /></label>}
+              {projectFilter !== "all" && pricingDate && <label><span>生效时刻（北京时间，可选）</span><input type="time" value={pricingTime} onChange={(event) => setPricingTime(event.target.value)} /></label>}
             </div>
+            {projectFilter !== "all" && pricingDate && <p className="cost-hint">仅应用到 {pricingDate}{pricingTime ? ` ${pricingTime}（北京时间）` : " 当天零点"}起提交且未锁价的任务。不影响其他项目或新任务使用的现价。</p>}
             <div className="cost-model-list">
               {visibleModels.map((item) => {
                 const key = modelPriceKey(item.profileId, item.model);
-                const setting = settings[key] || {};
-                return <div className="cost-model-price-card" key={key}><div className="cost-model-row"><button className={`favorite-star${setting.favorite ? " active" : ""}`} title="设为常用模型" onClick={() => updateSetting(item.profileId, item.model, { favorite: !setting.favorite })}>★</button><strong>{item.providerName}</strong><code>{item.model}</code><label><span>{isResolutionPricedModel(item.model) ? "通用每条" : "每条"}</span><input aria-label={`${item.providerName} ${item.model} 通用每条金额`} type="number" min="0" step="0.01" value={setting.unitPrice ?? ""} onChange={(event) => updatePrice(item.profileId, item.model, event.target.value)} placeholder="0.00" /><b>元</b></label></div><ResolutionPriceFields model={item.model} entry={setting} labelPrefix={`${item.providerName} ${item.model}`} onChange={(resolution, value) => updatePrice(item.profileId, item.model, value, resolution)} /></div>;
+                const setting = projectFilter === "all" ? {} : projectCostEntry(settings, projectFilter, item.profileId, item.model, effectivePriceDate);
+                const favorite = settings[key]?.favorite;
+                const billingUnit = setting.billingUnit || defaultBillingUnit(item.model);
+                return <div className="cost-model-price-card" key={key}><div className="cost-model-row"><button className={`favorite-star${favorite ? " active" : ""}`} title="设为常用模型" onClick={() => updateSetting(item.profileId, item.model, { favorite: !favorite })}>★</button><strong>{item.providerName}</strong><code>{item.model}</code><label><select aria-label={`${item.providerName} ${item.model} 计费方式`} disabled={projectFilter === "all"} value={billingUnit} onChange={(event) => updateBillingUnit(item.profileId, item.model, event.target.value)}><option value="video">按条 · 元/条</option><option value="second">按秒 · 元/秒</option></select><input aria-label={`${projectFilter} ${item.providerName} ${item.model} 通用单价`} disabled={projectFilter === "all"} type="number" min="0" step="0.0001" value={setting.unitPrice ?? ""} onChange={(event) => updatePrice(item.profileId, item.model, event.target.value)} placeholder="未填写" /><b>元</b></label></div><ResolutionPriceFields model={item.model} entry={{ ...setting, billingUnit }} historical={!!pricingDate} disabled={projectFilter === "all"} labelPrefix={`${projectFilter} ${item.providerName} ${item.model}`} onChange={(resolution, value) => updatePrice(item.profileId, item.model, value, resolution)} /></div>;
               })}
             </div>
           </section>}
 
           {activeTab === "finance" && <div className="cost-pane" role="tabpanel" aria-label="收支账本">
             <div className="cost-filterbar cost-filterbar-end">
-              <details className="cost-info"><summary>说明</summary><div><p>每个月单独录入一次平台结算，不会自动沿用上月收入。抖音、百家号收入都需要每月分别录入。</p><p>API 估算成本＝逐条匹配分辨率单价后求和（无专属价时沿用模型通用价）；净收益＝收入 − 手动成本 − API 估算成本。</p></div></details>
+              <details className="cost-info"><summary>说明</summary><div><p>每个月单独录入一次平台结算，不会自动沿用上月收入。抖音、百家号收入都需要每月分别录入。</p><p>API 估算成本按项目独立计价：按条取单价，按秒乘以提交时长；已锁价任务使用当时快照。净收益＝收入 − 手动成本 − API 估算成本。</p></div></details>
             </div>
 
             <div className="finance-breakdown">
               <div><h4>收入构成</h4><dl><div><dt>抖音结算收入</dt><dd>{moneyCents(financeSummary.douyinIncomeCents)}</dd></div><div><dt>百家号结算收入</dt><dd>{moneyCents(financeSummary.baijiahaoIncomeCents)}</dd></div></dl></div>
               <div><h4>成本构成</h4><dl><div><dt title="会员费、素材费等">手动成本</dt><dd>{moneyCents(financeSummary.manualCostCents)}</dd></div><div><dt title="已完成任务按分辨率专属价／模型通用价逐条求和">API 估算成本</dt><dd>{moneyCents(financeSummary.apiCostCents)}</dd></div></dl></div>
             </div>
-            {(financeSummary.unpricedTasks || financeSummary.undatedTasks) > 0 && <p className="cost-hint">当前统计仍有 {financeSummary.unpricedTasks ? `${financeSummary.unpricedTasks} 条已完成任务未填写模型单价` : ""}{financeSummary.unpricedTasks && financeSummary.undatedTasks ? "；" : ""}{financeSummary.undatedTasks ? `${financeSummary.undatedTasks} 条任务没有可用日期，未计入指定月份` : ""}。</p>}
+            {(financeSummary.unpricedTasks || financeSummary.undatedTasks) > 0 && <p className="cost-hint">当前统计仍有 {financeSummary.unpricedTasks ? `${financeSummary.unpricedTasks} 条已完成任务缺少单价或计费时长，未计入 API 成本` : ""}{financeSummary.unpricedTasks && financeSummary.undatedTasks ? "；" : ""}{financeSummary.undatedTasks ? `${financeSummary.undatedTasks} 条任务没有可用日期，未计入指定月份` : ""}。</p>}
 
-            <h4 className="cost-subtitle">API 生成成本 <small>按已完成任务 × 模型单价估算；月度合计已含在上方收益曲线的成本里</small></h4>
+            <h4 className="cost-subtitle">API 生成成本 <small>已完成任务按本项目的按条／按秒价格估算；已计入上方成本</small></h4>
             <div className="cost-period-cards">
               {[["今天", today], ["本周", week], ["本月", month]].map(([label, value]) => (
                 <div className="cost-kpi" key={label}><span>{label}预计成本</span><b>{money(value.cost)}</b><small>已生成 {value.generated} 条 · 提交 {value.submitted} 条 · 失败 {value.failed} 条</small></div>

@@ -171,6 +171,7 @@ test("actual batch form preparation keeps image3's prompt filename, metadata and
   let captured;
   let calls = 0;
   const ctx = vm.createContext({
+    loadCostSettings: () => ({}),
     reindex, reconcileBatchReferenceTags, internalizeProjectAliases, normalizeImageReferenceBindings,
     parametersFor: () => ({ duration: 15, resolution: "720p", ratio: "16:9", quantity: 1, syncAudio: true }),
     fixedContent: "", autoReference: true, FormData, performance, headers: {}, submissionMode: "ordered", uid: () => "mock-request",

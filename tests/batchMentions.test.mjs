@@ -191,6 +191,7 @@ test("deleting a preceding manual image keeps a selected second image mapped to 
   let captured;
   Object.assign(ctx, {
     parametersFor: () => ({ duration: 15, resolution: "720p", ratio: "16:9", quantity: 1, syncAudio: true }), internalizeProjectAliases,
+    loadCostSettings: () => ({}),
     fixedContent: "", autoReference: true, FormData, performance, headers: {}, submissionMode: "ordered", uid: () => "mock-request",
     activeProfile: { id: "test", adapter: "lwaigc", name: "测试", model: "mock" }, recordDiagnostic: () => {}, diagnosticHeaders: () => ({}),
     uploadKey: (_item, reference) => reference.id, resolveFile: (reference) => reference.file,

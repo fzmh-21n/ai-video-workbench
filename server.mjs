@@ -123,7 +123,7 @@ import {
   sanitizeDiagnostic,
 } from "./serverDiagnostics.mjs";
 import { capabilityLimitIssue, submissionTimeoutForAdapter } from "./src/providerCatalog.js";
-import { cosFingerprintKey, cosPublicUrl, normalizeCosConfig } from "./src/cosStorage.js";
+import { buildCosSignedReadUrl, cosFingerprintKey, cosPublicUrl, cosSignedReadKey, normalizeCosConfig } from "./src/cosStorage.js";
 import { faceScreenRouter } from "./serverFaceScreen.mjs";
 import { textServiceRouter } from "./serverTextService.mjs";
 import { createDramaTrafficService, dramaTrafficRouter } from "./serverDramaTraffic.mjs";
@@ -837,13 +837,34 @@ async function uploadTemporaryMedia(file, material = {}, req) {
   );
 }
 
-async function uploadCosMedia(storage, file, material = {}, req) {
+const pandaAudioCosUploads = new Map();
+
+async function uploadCosMedia(storage, file, material = {}, req, pandaAudioFormat) {
   const bytes = fileBytes(file);
   const displayName = String(material.name || file.originalname || "本地素材");
   const kind = ["image", "audio", "video"].includes(material.kind) ? material.kind : "file";
-  const extension = path.extname(displayName || file.originalname || "").toLowerCase().replace(/[^.a-z0-9]/g, "");
+  const extension = pandaAudioFormat?.extension ?? path.extname(displayName || file.originalname || "").toLowerCase().replace(/[^.a-z0-9]/g, "");
   const digest = crypto.createHash("sha256").update(bytes).digest("hex");
   const key = cosFingerprintKey({ kind, digest, extension });
+  const url = cosPublicUrl(storage, key);
+  if (!pandaAudioFormat) {
+    await ensureCosObject(storage, file.mimetype, { key, digest, kind, displayName, bytes }, req);
+    return url;
+  }
+  let pending = pandaAudioCosUploads.get(url);
+  if (!pending) {
+    pending = ensureCosObject(storage, pandaAudioFormat.contentType, { key, digest, kind, displayName, bytes }, req);
+    pandaAudioCosUploads.set(url, pending);
+  }
+  try {
+    await pending;
+    return buildCosSignedReadUrl(storage, key, { now: Date.now() });
+  } finally {
+    if (pandaAudioCosUploads.get(url) === pending) pandaAudioCosUploads.delete(url);
+  }
+}
+
+async function ensureCosObject(storage, contentType, { key, digest, kind, displayName, bytes }, req) {
   const startedAt = Date.now();
   writeDiagnostic(req, "cos_upload_started", { service: "Tencent COS", fileName: displayName, kind, bytes: bytes.length });
   try {
@@ -867,14 +888,14 @@ async function uploadCosMedia(storage, file, material = {}, req) {
         fingerprint: digest,
         durationMs: Date.now() - startedAt,
       });
-      return cosPublicUrl(storage, key);
+      return;
     }
     await new Promise((resolve, reject) => client.putObject({
       Bucket: storage.bucket,
       Region: storage.region,
       Key: key,
       Body: bytes,
-      ContentType: file.mimetype || "application/octet-stream",
+      ContentType: contentType || "application/octet-stream",
     }, (error, data) => error ? reject(error) : resolve(data)));
     writeDiagnostic(req, "cos_upload_completed", {
       service: "Tencent COS",
@@ -884,7 +905,6 @@ async function uploadCosMedia(storage, file, material = {}, req) {
       fingerprint: digest,
       durationMs: Date.now() - startedAt,
     });
-    return cosPublicUrl(storage, key);
   } catch (error) {
     const status = Number(error?.statusCode || error?.status || 500);
     const message = error?.error?.Message || error?.message || error?.code || "COS 上传失败";
@@ -897,6 +917,104 @@ async function uploadCosMedia(storage, file, material = {}, req) {
       error: message,
     });
     throw httpError(status, `腾讯云 COS 上传失败：${message}`);
+  }
+}
+
+function isPandaAudio(config, kind, file) {
+  return config.adapter === "seedancevideo" && config.baseUrl === PANDA626_BASE_URL
+    && (kind === "audio" || String(file?.mimetype || "").startsWith("audio/"));
+}
+
+function pandaAudioFormat(bytes) {
+  const header = (start, end) => bytes.toString("latin1", start, end);
+  if (["RIFF", "RF64", "BW64", "RIFX"].includes(header(0, 4)) && header(8, 12) === "WAVE")
+    return { extension: ".wav", contentType: "audio/wav" };
+  if (header(0, 4) === "fLaC") return { extension: ".flac", contentType: "audio/flac" };
+  if (header(0, 4) === "FORM" && ["AIFF", "AIFC"].includes(header(8, 12)))
+    return { extension: ".aiff", contentType: "audio/aiff" };
+  if (header(4, 8) === "ftyp" && ["M4A ", "M4B "].includes(header(8, 12)))
+    return { extension: ".m4a", contentType: "audio/mp4" };
+  if (header(0, 4) === "OggS" && bytes[26]) {
+    const packet = 27 + bytes[26];
+    if (header(packet, packet + 8) === "OpusHead" || (bytes[packet] === 1 && header(packet + 1, packet + 7) === "vorbis")
+      || header(packet, packet + 8) === "Speex   ")
+      return { extension: ".ogg", contentType: "audio/ogg" };
+  }
+  if (bytes.length >= 7 && bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0 && (bytes[2] & 0x3c) < 0x34)
+    return { extension: ".aac", contentType: "audio/aac" };
+  const mp3Frame = bytes.length >= 4 && bytes[0] === 0xff && (bytes[1] & 0xe6) === 0xe2
+    && (bytes[1] & 0x18) !== 0x08 && (bytes[2] & 0xf0) !== 0xf0 && (bytes[2] & 0x0c) !== 0x0c;
+  const mp3Tag = bytes.length >= 10 && header(0, 3) === "ID3" && bytes[3] >= 2 && bytes[3] <= 4
+    && bytes.subarray(6, 10).every((byte) => byte < 0x80);
+  if (mp3Frame || mp3Tag) return { extension: ".mp3", contentType: "audio/mpeg" };
+  return null;
+}
+
+async function verifyPandaAudioUrl(url, extension) {
+  let response;
+  let reader;
+  try {
+    response = await fetch(url, {
+      redirect: "manual",
+      headers: { Range: "bytes=0-511" },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (![200, 206].includes(response.status))
+      throw httpError(response.status, `COS 直链读取失败（HTTP ${response.status}）`);
+    if (!/^audio\//i.test(response.headers.get("content-type") || "") || !response.body)
+      throw httpError(422, "COS 直链返回的内容类型不是音频");
+    reader = response.body.getReader();
+    const bytes = Buffer.alloc(512);
+    let length = 0;
+    while (length < bytes.length) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value.subarray(0, bytes.length - length);
+      bytes.set(chunk, length);
+      length += chunk.length;
+    }
+    if (pandaAudioFormat(bytes.subarray(0, length))?.extension !== extension)
+      throw httpError(422, "COS 直链返回的文件头与音频格式不符");
+  } catch (error) {
+    if (error.status) throw error;
+    throw httpError(502, error.name === "TimeoutError" ? "COS 音频直链读取超时" : "COS 音频直链无法读取");
+  } finally {
+    await (reader ? reader.cancel() : response?.body?.cancel())?.catch(() => {});
+  }
+}
+
+async function preparePandaAudio(storage, file, material, req) {
+  const name = material.name || file?.originalname || material.tag || "未命名音频";
+  try {
+    if (!storage) throw httpError(400, "请先在工作台配置腾讯云 COS");
+    const cached = material.url && cosSignedReadKey(storage, material.url);
+    let link;
+    let extension;
+    if (cached && /^workbench\/audio\/[a-f0-9]{64}\.(wav|mp3|m4a|aac|flac|ogg|aiff)$/.test(cached.key)) {
+      extension = path.extname(cached.key);
+      link = cached.expiresAt > Date.now() + 5 * 60_000
+        ? { url: material.url, expiresAt: cached.expiresAt }
+        : buildCosSignedReadUrl(storage, cached.key, { now: Date.now() });
+      try {
+        await verifyPandaAudioUrl(link.url, extension);
+      } catch (error) {
+        if (link.url !== material.url || ![401, 403].includes(error.status)) throw error;
+        link = buildCosSignedReadUrl(storage, cached.key, { now: Date.now() });
+        await verifyPandaAudioUrl(link.url, extension);
+      }
+    } else {
+      if (!file) throw httpError(400, "请重新添加本地音频文件");
+      const format = pandaAudioFormat(fileBytes(file));
+      if (!format) throw httpError(422, "无法识别音频文件格式");
+      extension = format.extension;
+      link = await uploadCosMedia(storage, file, { ...material, kind: "audio" }, req, format);
+      await verifyPandaAudioUrl(link.url, extension);
+    }
+    writeDiagnostic(req, "panda_audio_cos_verified", { fileName: name, extension });
+    return { ...link, uploadMode: "panda-audio-cos" };
+  } catch (error) {
+    throw httpError(error.status >= 400 && error.status < 500 ? 422 : 502,
+      `Panda 参考音频「${name}」：${error.message}。本次未提交生成`);
   }
 }
 
@@ -1021,6 +1139,7 @@ async function uploadMedia(config, file, material = {}, req) {
   if (config.adapter === "huajing") return uploadHuajingMaterial(config, file, material);
   if (config.adapter === "aiyrx") return uploadAiyrxAsset(config, file, material, req);
   const storage = cosConfig();
+  if (isPandaAudio(config, material.kind, file)) return preparePandaAudio(storage, file, material, req);
   if (storage && !requiresProviderAssetUpload(config.adapter)) return uploadCosMedia(storage, file, material, req);
   if (mediaUploadMode(config, file.mimetype) === "temporary") {
     return uploadTemporaryMedia(file, material, req);
@@ -1293,6 +1412,13 @@ async function prepareMaterials(config, files, meta, req) {
       cursor += 1;
       const item = meta[index];
       const kind = ["image", "audio", "video"].includes(item.kind) ? item.kind : "image";
+      const file = files[Number(item.fileIndex)];
+      const pandaFile = item.fileIndex == null || item.fileIndex === "" ? undefined : file;
+      if (isPandaAudio(config, kind, pandaFile)) {
+        const prepared = await uploadMedia(config, pandaFile, { ...item, kind }, req);
+        materials[index] = { ...item, kind: "audio", ...prepared };
+        continue;
+      }
       if ((config.adapter === "aiyrx" || (config.adapter === "huajing" && kind === "image")) && item.assetId) {
         materials[index] = { ...item, kind, assetId: String(item.assetId) };
         continue;
@@ -1330,7 +1456,6 @@ async function prepareMaterials(config, files, meta, req) {
         materials[index] = { ...item, kind, url };
         continue;
       }
-      const file = files[Number(item.fileIndex)];
       if (!file) throw httpError(400, `找不到素材文件：${item.name || item.tag}`);
       let prepared;
       if (kind === "image" && config.adapter === "newapi" && !config.mediaUploadUrl && !cosConfig()) {
@@ -1554,7 +1679,7 @@ function materialCacheExpiresAt(materials) {
 
 async function createSeedanceVideo(config, input) {
   const idempotencyKey = /^[0-9a-f-]{36}$/i.test(input.clientSubmissionKey || "") ? input.clientSubmissionKey : crypto.randomUUID();
-  const bodyText = JSON.stringify(seedanceVideoPayload(config.model, input));
+  const bodyText = JSON.stringify(seedanceVideoPayload(config.model, input, config.baseUrl));
   if (Buffer.byteLength(bodyText) > 1024 * 1024) throw httpError(413, "Seedance 视频请求体不能超过 1 MiB");
   const journalPath = path.join(dataDir, "seedance-video-submissions.jsonl");
   appendFileSync(journalPath, `${JSON.stringify({
@@ -2715,6 +2840,7 @@ app.post("/api/materials", upload.array("references", 50), async (req, res, next
         assetId: item.assetId,
         bytes: item.bytes || item.sizeBytes || null,
         durationSeconds: item.durationSeconds || null,
+        ...(item.uploadMode === "panda-audio-cos" ? { uploadMode: item.uploadMode, expiresAt: item.expiresAt } : {}),
       })),
       expiresAt: config.adapter === "huajing" ? Number.MAX_SAFE_INTEGER : materialCacheExpiresAt(materials),
     });
@@ -3021,7 +3147,10 @@ app.post("/api/tasks", upload.array("references", 50), async (req, res, next) =>
         createdAt,
       };
     });
-    res.status(202).json({ tasks });
+    const pandaAudioMaterials = materials
+      .filter((item) => item.uploadMode === "panda-audio-cos" && item.projectAssetKey)
+      .map(({ projectAssetKey: key, url, expiresAt, uploadMode }) => ({ key, url, expiresAt, uploadMode }));
+    res.status(202).json({ tasks, ...(pandaAudioMaterials.length ? { pandaAudioMaterials } : {}) });
     writeDiagnostic(req, "task_response_sent", { quantity: tasks.length });
   } catch (error) {
     writeDiagnostic(req, "task_submission_failed", {

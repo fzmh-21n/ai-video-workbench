@@ -31,6 +31,7 @@ function context(names = [personName, sceneName, outfitName], images = 9) {
   const requests = [];
   let nextId = 0;
   const ctx = vm.createContext({
+    loadCostSettings: () => ({}),
     projectAssets, batchImageReferenceIssues, reindex, reconcileBatchReferenceTags, internalizeProjectAliases,
     normalizeImageReferenceBindings, planProjectReferences, readMediaDuration: async () => null,
     uid: (prefix) => `${prefix}-${++nextId}`, capability: { images, audios: 3, videos: 3 },

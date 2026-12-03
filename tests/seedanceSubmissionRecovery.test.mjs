@@ -30,6 +30,19 @@ test("ambiguous duplicate prompts and missing history never authorize new genera
   assert.ok(matchSeedanceSubmission(submission, []).reason);
   assert.deepEqual(matchSeedanceSubmission(submission, [{ ...task, idempotency_key: "key-a" }, { ...task, id: "other", idempotency_key: "key-b" }]), { taskId: "task-a" });
 });
+
+test("Panda history can omit an audio display name but must retain the exact signed URL", () => {
+  const audio = { type: "reference_voice", url: "https://cos.test/voice.wav?q-signature=original", name: "声音1.wav" };
+  const original = {
+    ...submission, baseUrl: "https://panda626.com",
+    request: { ...submission.request, input: { ...submission.request.input, media: [audio] } },
+  };
+  const history = { ...task, input: { ...task.input, media: [{ url: audio.url, type: audio.type }] } };
+  assert.deepEqual(matchSeedanceSubmission(original, [history]), { taskId: task.id });
+  const changedUrl = { ...history, input: { ...history.input, media: [{ ...history.input.media[0], url: "https://cos.test/voice.wav?q-signature=changed" }] } };
+  assert.ok(matchSeedanceSubmission(original, [changedUrl]).reason);
+  assert.ok(matchSeedanceSubmission({ ...original, baseUrl: "https://772808.xyz" }, [history]).reason);
+});
 test("journal preserves request through state updates and tolerates an incomplete last line", () => {
   const rows = seedanceSubmissionJournal(`${JSON.stringify(submission)}\n${JSON.stringify({ idempotencyKey: "key-a", state: "unknown" })}\n{broken`);
   assert.equal(rows.get("key-a").request.input.prompt, submission.request.input.prompt);

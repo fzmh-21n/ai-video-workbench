@@ -1,6 +1,7 @@
 import { ACTIVE_TASK_PROJECT_KEY, TASK_PROJECT_CREATED_AT_KEY, TASK_PROJECT_RATIOS_KEY, TASK_PROJECTS_KEY, UNCLASSIFIED_PROJECT } from "./taskProjects.js";
 import { TASK_PROJECT_FIXED_CONTENT_KEY } from "./fixedContentStore.js";
 import { HONGGUO_PLAYS_KEY, loadHongguoPlays, loadProjectFinance } from "./projectFinance.js";
+import { COST_SETTINGS_KEY, projectPriceKey } from "./costAnalytics.js";
 
 const PROJECT_FINANCE_KEY = "video-workbench-project-finance-v1";
 
@@ -52,6 +53,19 @@ export async function persistTaskProjectRename(plan, renameRecords, storage = lo
     [TASK_PROJECT_RATIOS_KEY, JSON.stringify(plan.ratios)],
     [TASK_PROJECT_FIXED_CONTENT_KEY, JSON.stringify(plan.fixedContent)],
   ];
+  const costRaw = storage.getItem(COST_SETTINGS_KEY);
+  if (costRaw) {
+    const costs = JSON.parse(costRaw);
+    const prices = {};
+    let changed = false;
+    for (const [key, entry] of Object.entries(costs.projectPrices || {})) {
+      const [name, profileId, model] = JSON.parse(key);
+      if (name === plan.to) throw new Error("目标项目已有模型价格记录，不会合并价格");
+      if (name === plan.from) changed = true;
+      prices[name === plan.from ? projectPriceKey(plan.to, profileId, model) : key] = entry;
+    }
+    if (changed) changes.push([COST_SETTINGS_KEY, JSON.stringify({ ...costs, projectPrices: prices })]);
+  }
   if (financeEntries?.some((entry) => String(entry.projectName || "").trim() === plan.from)) {
     changes.push([PROJECT_FINANCE_KEY, JSON.stringify(financeEntries.map((entry) => (
       String(entry.projectName || "").trim() === plan.from ? { ...entry, projectName: plan.to } : entry

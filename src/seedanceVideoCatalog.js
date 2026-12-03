@@ -89,17 +89,20 @@ export function seedanceVideoModels(body) {
   return { models, capabilities, labels };
 }
 
-export function seedanceVideoPayload(model, input) {
+export function seedanceVideoPayload(model, input, baseUrl) {
   const media = (Array.isArray(input?.materials) ? input.materials : [])
     .filter((item) => item?.url)
-    .map((item) => ({
-      type: item.kind === "audio"
+    .map((item) => {
+      const type = item.kind === "audio"
         ? "reference_voice"
         : item.kind === "video"
           ? "reference_video"
-          : "reference_image",
-      url: item.url,
-    }));
+          : "reference_image";
+      const name = baseUrl === PANDA626_BASE_URL && type === "reference_voice"
+        ? Array.from(String(item.name || "").trim()).slice(0, 160).join("")
+        : "";
+      return { type, url: item.url, ...(name ? { name } : {}) };
+    });
   const parameters = {
     resolution: input.resolution,
     ratio: input.aspectRatio,

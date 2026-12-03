@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import ResolutionPriceFields from "./ResolutionPriceFields.jsx";
-import { isResolutionPricedModel, modelPriceKey as priceKey, withCostUnitPrice } from "./costAnalytics.js";
+import { defaultBillingUnit, isResolutionPricedModel, modelPriceKey as priceKey, modelResolutionPrices, projectCostEntry, withCostBillingUnit, withCostUnitPrice } from "./costAnalytics.js";
 import { allTasks, putTasks } from "./taskStore.js";
 import {
   loadCostSettings,
@@ -132,6 +132,7 @@ export default function TaskProjectManager({ activeProject, mutationBusy = false
         : task));
       setHistoryProject((current) => current === projectName ? nextName : current);
       setExpandedModels((current) => current.map((item) => item === projectName ? nextName : item));
+      setSettings(loadCostSettings());
     } catch (renameError) {
       setError(renameError.message || "重命名项目失败");
     } finally {
@@ -145,9 +146,20 @@ export default function TaskProjectManager({ activeProject, mutationBusy = false
       : [...current, projectName]);
   }
 
-  function updatePrice(profileId, model, value, resolution = "") {
-    setSettings((current) => {
-      const next = withCostUnitPrice(current, profileId, model, value, resolution);
+  function updatePrice(projectName, profileId, model, value, resolution = "") {
+    setSettings(() => {
+      const next = withCostUnitPrice(loadCostSettings(), profileId, model, value, resolution, projectName);
+      saveCostSettings(next);
+      return next;
+    });
+  }
+
+  function updateBillingUnit(projectName, profileId, model, value) {
+    const entry = projectCostEntry(settings, projectName, profileId, model);
+    if ([entry.unitPrice, ...Object.values(entry.resolutionPrices || {})].some((price) => price != null && price !== "")
+      && !window.confirm("更改计费方式将清空这里的旧单价，请按新单位重新填写。已锁价任务不受影响。继续吗？")) return;
+    setSettings(() => {
+      const next = withCostBillingUnit(loadCostSettings(), profileId, model, value, projectName);
       saveCostSettings(next);
       return next;
     });
@@ -190,22 +202,25 @@ export default function TaskProjectManager({ activeProject, mutationBusy = false
                     {projectName !== UNCLASSIFIED_PROJECT && <button className="danger-button" disabled={!!deletingProject || !!renamingProject} onClick={() => deleteProject(projectName)}>{deletingProject === projectName ? "删除中…" : "删除项目"}</button>}
                   </div>
                   {expanded && <div className="task-project-models">
-                    {models.length ? models.map((item) => (
+                    {models.length ? models.map((item) => {
+                      const entry = projectCostEntry(settings, projectName, item.profileId, item.model);
+                      const billingUnit = entry.billingUnit || defaultBillingUnit(item.model);
+                      return (
                       <div className="task-project-model-row" key={item.key}>
                         <strong title={item.providerName}>{item.providerName}</strong>
                         <code title={item.model}>{item.model}{isResolutionPricedModel(item.model) && <small> · {item.resolution || "分辨率未记录"}</small>}</code>
                         <span>成功 {item.count} 条</span>
                         <label>
-                          <span>每条</span>
-                          <input aria-label={`${item.providerName} ${item.model} 每条金额`} type="number" min="0" step="0.01" value={isResolutionPricedModel(item.model) && item.resolution ? item.unitPrice : settings[item.settingKey || item.key]?.unitPrice ?? ""} onChange={(event) => updatePrice(item.profileId, item.model, event.target.value, item.resolution)} />
+                          <select aria-label={`${projectName} ${item.model} 计费方式`} value={billingUnit} onChange={(event) => updateBillingUnit(projectName, item.profileId, item.model, event.target.value)}><option value="video">每条</option><option value="second">每秒</option></select>
+                          <input aria-label={`${projectName} ${item.providerName} ${item.model} 单价`} type="number" min="0" step="0.0001" value={isResolutionPricedModel(item.model) && item.resolution ? modelResolutionPrices(item.model, entry)[item.resolution] ?? "" : entry.unitPrice ?? ""} onChange={(event) => updatePrice(projectName, item.profileId, item.model, event.target.value, item.resolution)} />
                           <b>元</b>
                         </label>
-                        <b>小计 {money(item.subtotal)}</b>
+                        <b>小计 {money(item.subtotal)}{item.unverified > 0 && <small> · {item.unverified} 条价格待核实</small>}</b>
                       </div>
-                    )) : <p>这个项目还没有生成成功的模型。</p>}
+                    ); }) : <p>这个项目还没有生成成功的模型。</p>}
                     {[...new Map(models.filter((item) => isResolutionPricedModel(item.model)).map((item) => [priceKey(item.profileId, item.model), item])).values()].map((item) => <div className="project-resolution-prices" key={item.settingKey}>
                       <strong>{item.providerName} · {item.model} 分辨率价格</strong>
-                      <ResolutionPriceFields model={item.model} entry={settings[item.settingKey] || {}} labelPrefix={`${item.providerName} ${item.model}`} onChange={(resolution, value) => updatePrice(item.profileId, item.model, value, resolution)} />
+                      <ResolutionPriceFields model={item.model} entry={projectCostEntry(settings, projectName, item.profileId, item.model)} labelPrefix={`${projectName} ${item.providerName} ${item.model}`} onChange={(resolution, value) => updatePrice(projectName, item.profileId, item.model, value, resolution)} />
                     </div>)}
                   </div>}
                 </article>
@@ -213,7 +228,7 @@ export default function TaskProjectManager({ activeProject, mutationBusy = false
             })}
           </div>
         )}
-        <p className="cost-footnote">预计成本只统计已生成任务。这里填写的模型单价会同步到“成本统计”，失败和生成中的任务不计费。</p>
+        <p className="cost-footnote">单价和计费方式仅属于本项目，不影响其他项目。已设置价格的新任务按提交时价格锁价；旧价请到「成本统计」按生效日期核对。按秒成本＝每秒单价×提交时长。失败和生成中的任务不计入估算，不代表中转已退款。</p>
       </section>
     </div>
   );

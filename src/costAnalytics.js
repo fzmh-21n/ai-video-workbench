@@ -1,9 +1,34 @@
 import { normalizeTaskResolution, recordedTaskResolution } from "./taskResolution.js";
 
 export const COST_SETTINGS_KEY = "video-workbench-cost-settings-v1";
+export const COST_RATE_PATCH_TYPE = "workbench-project-cost-rates-v1";
 
 export function modelPriceKey(profileId, model) {
   return `${String(profileId || "").trim()}::${String(model || "").trim()}`;
+}
+
+export function projectPriceKey(projectName, profileId, model) {
+  return JSON.stringify([String(projectName || "未归类"), String(profileId || ""), String(model || "")]);
+}
+
+export function defaultBillingUnit(model) {
+  return model === "xn-sd2.5-v1" ? "second" : "video";
+}
+
+export function projectCostEntry(settings, projectName, profileId, model, effectiveDate = "") {
+  const scoped = settings?.projectPrices?.[projectPriceKey(projectName, profileId, model)] || {};
+  if (effectiveDate) return scoped.history?.[effectiveDate] || { billingUnit: defaultBillingUnit(model) };
+  const { history, ...current } = scoped;
+  if (Object.keys(current).length) return current;
+  const legacy = settings?.[modelPriceKey(profileId, model)];
+  // A value entered in the old 元/条 UI must never be reinterpreted as 元/秒.
+  return legacy && priceNumber(legacy.unitPrice) !== null ? { ...legacy, billingUnit: legacy.billingUnit || "video" } : legacy || {};
+}
+
+export function recordedTaskSeconds(task) {
+  const value = task?.submittedSeconds ?? task?.reuseSnapshot?.duration ?? task?.seconds ?? task?.duration;
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
 }
 
 export function loadCostSettings(storage = localStorage) {
@@ -61,23 +86,137 @@ function priceNumber(value) {
   return Number.isFinite(number) && number >= 0 ? number : null;
 }
 
-export function resolvedTaskPrice(task, settings = {}) {
-  const entry = settings?.[modelPriceKey(task?.profileId, task?.model)] || {};
-  const resolution = recordedTaskResolution(task);
-  const prices = modelResolutionPrices(task?.model, entry);
-  const specific = resolution ? priceNumber(prices[resolution]) : null;
-  const generic = priceNumber(entry.unitPrice);
-  return { resolution, unitPrice: specific ?? generic ?? 0, priced: specific !== null || generic !== null,
-    source: specific !== null ? "resolution" : generic !== null ? "model" : "unpriced" };
+function historicalCostEntry(history, resolution, submittedAt) {
+  let match;
+  let latest = -Infinity;
+  for (const [key, entry] of Object.entries(history || {})) {
+    const start = Date.parse(key.includes("T") ? key : `${key}T00:00:00`);
+    if (!(start <= submittedAt && start >= latest)) continue;
+    // A change to one resolution must leave rates for other resolutions alone.
+    if (!(resolution && priceNumber(resolutionPrices(entry)[resolution]) !== null)
+      && priceNumber(entry?.unitPrice) === null) continue;
+    match = entry;
+    latest = start;
+  }
+  return match;
 }
 
-export function withCostUnitPrice(settings, profileId, model, value, resolution = "") {
+export function resolvedTaskPrice(task, settings = {}, forSubmission = false) {
+  const snapshotPrice = priceNumber(task?.costUnitPrice);
+  const snapshot = snapshotPrice !== null && ["video", "second"].includes(task?.costBillingUnit);
+  const scoped = settings?.projectPrices?.[projectPriceKey(task?.projectName, task?.profileId, task?.model)];
+  const submittedAt = Number(task?.createdAtMs) || Date.parse(task?.createdAt || "");
+  const resolution = recordedTaskResolution(task);
+  const historical = !snapshot && !forSubmission && submittedAt > 0
+    ? historicalCostEntry(scoped?.history, resolution, submittedAt) : undefined;
+  const entry = historical || projectCostEntry(settings, task?.projectName, task?.profileId, task?.model);
+  const prices = historical ? resolutionPrices(entry) : modelResolutionPrices(task?.model, entry);
+  const specific = resolution ? priceNumber(prices[resolution]) : null;
+  const generic = priceNumber(entry.unitPrice);
+  const unitPrice = snapshot ? snapshotPrice : specific ?? generic ?? 0;
+  const billingUnit = snapshot ? task.costBillingUnit : entry.billingUnit || defaultBillingUnit(task?.model);
+  const seconds = recordedTaskSeconds(task);
+  const priced = (snapshot || specific !== null || generic !== null) && (billingUnit !== "second" || seconds !== null);
+  const verified = priced && (snapshot || Boolean(entry.verifiedPrices?.[specific !== null ? resolution : "default"])
+    && (forSubmission || !!historical));
+  return { resolution, unitPrice, billingUnit, seconds, priced, verified,
+    amount: priced ? unitPrice * (billingUnit === "second" ? seconds : 1) : 0,
+    source: snapshot ? "snapshot" : specific !== null ? "resolution" : generic !== null ? "model" : "unpriced" };
+}
+
+function withProjectCostEntry(settings, projectName, profileId, model, entry, effectiveDate) {
+  if (!projectName || projectName === "all") throw new Error("请先选择具体项目再设置价格");
+  const key = projectPriceKey(projectName, profileId, model);
+  const history = settings?.projectPrices?.[key]?.history;
+  const updated = effectiveDate
+    ? { ...settings?.projectPrices?.[key], history: { ...history, [effectiveDate]: entry } }
+    : { ...entry, ...(history ? { history } : {}) };
+  return { ...settings, projectPrices: { ...settings?.projectPrices, [key]: updated } };
+}
+
+export function withCostUnitPrice(settings, profileId, model, value, resolution = "", projectName, effectiveDate) {
   const key = modelPriceKey(profileId, model);
-  const entry = settings?.[key] || {};
+  const entry = projectName === undefined ? settings?.[key] || {} : projectCostEntry(settings, projectName, profileId, model, effectiveDate);
   const normalized = normalizeTaskResolution(resolution);
-  return { ...settings, [key]: normalized
-    ? { ...entry, resolutionPrices: { ...modelResolutionPrices(model, entry), [normalized]: value } }
-    : { ...entry, unitPrice: value } };
+  const updated = normalized
+    ? { ...entry, resolutionPrices: { ...resolutionPrices(entry), [normalized]: value } }
+    : { ...entry, unitPrice: value };
+  if (projectName === undefined) return { ...settings, [key]: updated };
+  return withProjectCostEntry(settings, projectName, profileId, model, { ...updated,
+    billingUnit: entry.billingUnit || defaultBillingUnit(model),
+    verifiedPrices: { ...entry.verifiedPrices, [normalized || "default"]: priceNumber(value) !== null },
+  }, effectiveDate);
+}
+
+export function withCostBillingUnit(settings, profileId, model, billingUnit, projectName, effectiveDate) {
+  if (!["video", "second"].includes(billingUnit)) throw new Error("计费方式只能为按条或按秒");
+  const entry = projectCostEntry(settings, projectName, profileId, model, effectiveDate);
+  if ((entry.billingUnit || defaultBillingUnit(model)) === billingUnit) return settings;
+  return withProjectCostEntry(settings, projectName, profileId, model, { billingUnit, unitPrice: "",
+    resolutionPrices: Object.fromEntries(LG_COST_RESOLUTIONS.map((resolution) => [resolution, ""])),
+  }, effectiveDate);
+}
+
+export function applyCostRatePatch(settings, patch) {
+  if (patch?.type !== COST_RATE_PATCH_TYPE || !Array.isArray(patch.rates) || !patch.rates.length)
+    throw new Error("项目价格校准文件格式无效");
+  let next = settings;
+  for (const rate of patch.rates) {
+    const { projectName, profileId, model, resolution = "", effectiveAt = "", billingUnit, unitPrice } = rate || {};
+    if ([projectName, profileId, model].some((value) => typeof value !== "string" || !value.trim() || value !== value.trim())
+      || projectName === "all" || !["second", "video"].includes(billingUnit)
+      || (resolution && !normalizeTaskResolution(resolution))
+      || (effectiveAt && (typeof effectiveAt !== "string" || !Number.isFinite(Date.parse(effectiveAt))))
+      || typeof unitPrice !== "number" || priceNumber(unitPrice) === null)
+      throw new Error("项目价格校准包含无效的项目、模型、时间或单价");
+    const entry = projectCostEntry(next, projectName, profileId, model, effectiveAt);
+    if ((entry.billingUnit || defaultBillingUnit(model)) !== billingUnit) {
+      if ([entry.unitPrice, ...Object.values(entry.resolutionPrices || {})].some((value) => priceNumber(value) !== null))
+        throw new Error(`「${projectName}」的 ${model} 计费单位不同，未修改现有价格`);
+      next = withCostBillingUnit(next, profileId, model, billingUnit, projectName, effectiveAt);
+    }
+    next = withCostUnitPrice(next, profileId, model, String(unitPrice), resolution, projectName, effectiveAt);
+  }
+  return next;
+}
+
+export function withTaskCostSnapshot(task, settings = loadCostSettings()) {
+  const price = resolvedTaskPrice(task, settings, true);
+  return { ...task, ...(price.seconds !== null ? { submittedSeconds: price.seconds } : {}),
+    ...(price.priced && price.verified ? { costUnitPrice: price.unitPrice, costBillingUnit: price.billingUnit,
+      costPriceRecordedAtMs: Date.now() } : {}) };
+}
+
+export function mergeTaskPricing(stored, update) {
+  if (!stored || stored.id !== update.id) return update;
+  const result = { ...update };
+  for (const key of ["submittedSeconds", "costUnitPrice", "costBillingUnit", "costPriceRecordedAtMs"]) {
+    if (stored[key] != null) result[key] = stored[key];
+  }
+  return result;
+}
+
+export function projectPricingAudit(tasks, settings) {
+  const rows = new Map();
+  for (const task of tasks || []) {
+    if (task.status !== "completed") continue;
+    const projectName = task.projectName || "未归类";
+    const price = resolvedTaskPrice(task, settings);
+    const key = JSON.stringify([projectName, task.profileId, task.model, price.resolution]);
+    if (!rows.has(key)) rows.set(key, { projectName, providerName: task.providerName || "历史中转站",
+      model: task.model, resolution: price.resolution, count: 0, unverified: 0, missingSeconds: 0,
+      firstSubmittedAtMs: 0, lastSubmittedAtMs: 0 });
+    const row = rows.get(key);
+    row.count += 1;
+    if (!price.verified) row.unverified += 1;
+    if (price.billingUnit === "second" && price.seconds === null) row.missingSeconds += 1;
+    const time = Number(task.createdAtMs) || Date.parse(task.createdAt || "");
+    if (Number.isFinite(time) && time > 0) {
+      row.firstSubmittedAtMs = row.firstSubmittedAtMs ? Math.min(time, row.firstSubmittedAtMs) : time;
+      row.lastSubmittedAtMs = Math.max(time, row.lastSubmittedAtMs);
+    }
+  }
+  return [...rows.values()].sort((a, b) => a.projectName.localeCompare(b.projectName, "zh-CN") || String(a.model).localeCompare(String(b.model)));
 }
 
 function taskTimestamp(task) {
@@ -126,7 +265,7 @@ function periodLabel(date, period) {
 
 export function taskEstimatedCost(task, settings) {
   if (task?.status !== "completed") return 0;
-  return resolvedTaskPrice(task, settings).unitPrice;
+  return resolvedTaskPrice(task, settings).amount;
 }
 
 export function costSeries(tasks, settings, period = "day", count = 14, now = Date.now()) {
@@ -208,11 +347,14 @@ export function projectSuccessfulModels(tasks, settings, projectName) {
       count: 0,
       unitPrice: 0,
       subtotal: 0,
+      unverified: 0,
+      billingUnit: price.billingUnit,
     });
     const item = values.get(key);
     item.count += 1;
     item.unitPrice = price.unitPrice;
-    item.subtotal += price.unitPrice;
+    item.subtotal += price.amount;
+    if (!price.verified) item.unverified += 1;
   }
   return [...values.values()].map((item) => ({ ...item, subtotal: Number(item.subtotal.toFixed(4)) })).sort((left, right) => (
     left.providerName.localeCompare(right.providerName, "zh-CN")

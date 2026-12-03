@@ -3,13 +3,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { mergeSubmissionRecord, submissionRecord } from "../src/submissionRecords.js";
+import { mergeTaskPricing } from "../src/costAnalytics.js";
 import { taskDatabase } from "./helpers/taskDatabase.mjs";
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
 function harness(tasks, { failUpdateAt = 0, synchronousUpdateFailure = false, failCursorAt = 0 } = {}) {
   const { database, stats } = taskDatabase(tasks, { failUpdateAt, synchronousUpdateFailure, failCursorAt, errorMessage: "模拟项目改名写入失败" });
-  const context = vm.createContext({ Promise, Date, String, Number, Map, Set, Error, mergeSubmissionRecord, submissionRecord, IDBKeyRange: { only: (value) => value } });
+  const context = vm.createContext({ Promise, Date, String, Number, Map, Set, Error, mergeSubmissionRecord, mergeTaskPricing, submissionRecord, IDBKeyRange: { only: (value) => value } });
   const source = readFileSync(new URL("../src/taskStore.js", import.meta.url), "utf8")
     .replace(/^import .*;\r?\n/gm, "").replace(/export /g, "");
   vm.runInContext(source, context);

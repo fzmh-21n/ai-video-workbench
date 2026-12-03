@@ -1,9 +1,11 @@
 import { recordedTaskResolution } from "./taskResolution.js";
+import { mergeTaskPricing, recordedTaskSeconds } from "./costAnalytics.js";
 
 const FIELDS = [
   "id", "upstreamTaskId", "profileId", "providerName", "model", "projectName",
   "batchId", "batchTitle", "batchSection", "createdAtMs", "updatedAtMs", "createdAt", "completedAt",
   "status", "error", "retryOfTaskId", "retryAttempt", "cancelledByUser", "cost", "archivedAtMs", "submissionVerified",
+  "costUnitPrice", "costBillingUnit", "costPriceRecordedAtMs",
 ];
 
 export function submissionRecord(task) {
@@ -14,6 +16,8 @@ export function submissionRecord(task) {
     .map((field) => [field, field === "error" ? String(task[field] || "").slice(0, 500) : task[field]]));
   const resolution = recordedTaskResolution(task);
   if (resolution) record.resolution = resolution;
+  const seconds = recordedTaskSeconds(task);
+  if (seconds !== null) record.submittedSeconds = seconds;
   return record;
 }
 
@@ -39,5 +43,5 @@ export function mergeSubmissionRecord(stored, update) {
   if (stored.submissionVerified === true) record.submissionVerified = true;
   else if (record.submissionVerified === undefined && stored.submissionVerified === false) record.submissionVerified = false;
   else if (record.submissionVerified === false && stored.submissionVerified !== false) delete record.submissionVerified;
-  return record;
+  return mergeTaskPricing(stored, record);
 }

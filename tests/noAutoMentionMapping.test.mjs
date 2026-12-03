@@ -5,6 +5,7 @@ import vm from "node:vm";
 
 import { lwaigcReferencePrompt, lwaigcVideoPayload } from "../src/lwaigcCatalog.js";
 import { maxforaiReferencePrompt, maxforaiVideoPayload } from "../src/maxforaiCatalog.js";
+import { PANDA626_BASE_URL, SEEDANCE_VIDEO_BASE_URL } from "../src/seedanceVideoCatalog.js";
 import { suanliaiReferencePrompt, suanliaiVideoPayload } from "../src/suanliaiCatalog.js";
 
 const server = readFileSync(new URL("../server.mjs", import.meta.url), "utf8");
@@ -84,10 +85,13 @@ test("disabled generic and SuanliAI auto-mapping still return the original promp
 });
 
 test("material preparation retains the outside marker and every array position", async () => {
+  const routeSource = server.slice(server.indexOf("function isPandaAudio("), server.indexOf("function pandaAudioFormat("));
   const materialSource = server.slice(server.indexOf("async function prepareMaterials("), server.indexOf("function withReferenceMapping("));
-  const prepareMaterials = vm.runInNewContext(`${materialSource}\nprepareMaterials;`, { publicUrl: (url) => new URL(url) });
+  const prepareMaterials = vm.runInNewContext(`${routeSource}\n${materialSource}\nprepareMaterials;`, {
+    publicUrl: (url) => new URL(url), PANDA626_BASE_URL,
+  });
   const meta = materials.map((item, index) => ({ ...item, url: `https://assets.example/${index}` }));
-  const prepared = await prepareMaterials({ adapter: "seedancevideo" }, [], meta, {});
+  const prepared = await prepareMaterials({ adapter: "seedancevideo", baseUrl: SEEDANCE_VIDEO_BASE_URL }, [], meta, {});
   assert.deepEqual(Array.from(prepared, (item) => ({ ...item })), meta);
 });
 

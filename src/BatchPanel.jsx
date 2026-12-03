@@ -33,7 +33,10 @@ import { batchImageReferenceIssues, reindexBatchReferences as reindex, reconcile
 import { allTasks, getProjectTasks, getTasksByIds, putTasks } from "./taskStore.js";
 import { BATCH_PAGE_SIZE, batchItemPage, needsBatchStatusSync, syncBatchTaskStates } from "./batchPerformance.js";
 import { taskReuseSnapshot } from "./taskReuse.js";
+import { trimPromptStatistics } from "./promptTrim.js";
+import { loadCostSettings, withTaskCostSnapshot } from "./costAnalytics.js";
 import { seedanceSubmissionKey } from "./seedanceSubmissionRecovery.js";
+import { PANDA626_BASE_URL, seedanceVideoBaseUrl } from "./seedanceVideoCatalog.js";
 import { reviewedTask } from "./taskRegeneration.js";
 import { isTaskCancellable, manuallyCancelledTask } from "./taskCancellation.js";
 import { pollDelayForAdapter } from "./providerCatalog.js";
@@ -672,6 +675,12 @@ export default function BatchPanel({
 
   function resolveFile(reference, cached = null) {
     const file = reference.file || projectAssets.find((asset) => asset.key === reference.projectAssetKey)?.file || null;
+    if (pandaAudioReference(reference)) {
+      if (!file && !pandaAudioUpload(cached)) {
+        throw new Error(`Panda 参考音频“${reference.name || "未命名音频"}”缺少本地文件，请重新选择音频后提交。`);
+      }
+      return file;
+    }
     const cachedAvailable = cached && (!cached.expiresAt || Number(cached.expiresAt) > Date.now())
       && (/^https?:\/\//i.test(String(cached.url || "")) || (cached.assetId && (activeProfile.adapter === "aiyrx" || (activeProfile.adapter === "huajing" && reference.kind === "image"))));
     if (reference.source === "manual" && !file && !cachedAvailable && !/^https?:\/\//i.test(String(reference.url || ""))) {
@@ -680,8 +689,19 @@ export default function BatchPanel({
     return file;
   }
 
+  function pandaAudioReference(reference) {
+    return reference.kind === "audio" && activeProfile.adapter === "seedancevideo"
+      && seedanceVideoBaseUrl(activeProfile.baseUrl) === PANDA626_BASE_URL;
+  }
+
+  function pandaAudioUpload(cached) {
+    return cached?.uploadMode === "panda-audio-cos" && /^https:\/\//i.test(cached.url || "")
+      && Number.isFinite(cached.expiresAt) && cached.expiresAt > 0 ? cached : null;
+  }
+
   function uploadKey(item, reference) {
     const key = reference.projectAssetKey || `manual:${item.id}:${reference.id}`;
+    if (pandaAudioReference(reference)) return `panda-audio-cos:${key}`;
     return activeProfile.adapter === "unmau" ? `unmau-image-v1:${key}` : key;
   }
 
@@ -706,9 +726,13 @@ export default function BatchPanel({
     for (const item of targetItems) {
       for (const reference of item.references || []) {
         const key = uploadKey(item, reference);
-        const file = resolveFile(reference, nextUploaded[key]);
+        const savedUpload = nextUploaded[key];
+        const file = resolveFile(reference, savedUpload);
         if (activeProfile.adapter === "huajing" && reference.kind !== "image") continue;
-        if (file && (!nextUploaded[key] || Number(nextUploaded[key].expiresAt) <= Date.now())) {
+        const needsUpload = pandaAudioReference(reference)
+          ? !pandaAudioUpload(savedUpload)
+          : !savedUpload || Number(savedUpload.expiresAt) <= Date.now();
+        if (file && needsUpload) {
           unique.set(key, { item, reference, file });
         }
       }
@@ -808,7 +832,9 @@ export default function BatchPanel({
           url: material.url || "",
           assetId: material.assetId || "",
           sizeBytes: material.bytes || null,
-          expiresAt: body.expiresAt,
+          ...(material.uploadMode === "panda-audio-cos"
+            ? { uploadMode: material.uploadMode, expiresAt: material.expiresAt }
+            : { expiresAt: body.expiresAt }),
         };
       }
       completedThisRun += body.materials?.length || 0;
@@ -817,7 +843,7 @@ export default function BatchPanel({
       setUploadedProfileId(activeProfile.id);
       onNotice(`正在预上传素材：${completedThisRun}/${entries.length}${["ziyuai", "maxforai"].includes(activeProfile.adapter) ? "（单通道，限流时会自动等待）" : ""}`);
     }
-    setUploaded(nextUploaded);
+    setUploaded({ ...nextUploaded });
     setUploadedProfileId(activeProfile.id);
     if (!quiet) onNotice(activeProfile.adapter === "huajing"
       ? `预上传完成：${entries.length} 张图片已保存至华镜素材库，将复用素材 ID；音频和视频随任务上传`
@@ -875,10 +901,14 @@ export default function BatchPanel({
     form.set("autoReference", String(autoReference));
     let fileIndex = 0;
     const referenceMeta = references.map((reference) => {
-      const savedUpload = uploadCache[uploadKey(item, reference)];
-      const cached = savedUpload && (!savedUpload.expiresAt || Number(savedUpload.expiresAt) > Date.now()) ? savedUpload : null;
+      const key = uploadKey(item, reference);
+      const savedUpload = uploadCache[key];
+      const pandaAudio = key.startsWith("panda-audio-cos:");
+      // The server can renew a previously verified COS URL even after its signature expires.
+      const cached = pandaAudio ? pandaAudioUpload(savedUpload)
+        : savedUpload && (!savedUpload.expiresAt || Number(savedUpload.expiresAt) > Date.now()) ? savedUpload : null;
       const localFile = resolveFile(reference, cached);
-      const url = cached?.url || (/^https?:\/\//i.test(String(reference.url || "")) ? reference.url : "");
+      const url = cached?.url || (!pandaAudio && /^https?:\/\//i.test(String(reference.url || "")) ? reference.url : "");
       const file = url || cached?.assetId ? null : localFile;
       const meta = {
         tag: reference.tag,
@@ -890,6 +920,7 @@ export default function BatchPanel({
         sizeBytes: file?.size || cached?.sizeBytes || null,
         url,
         assetId: cached?.assetId || "",
+        ...(pandaAudio ? { projectAssetKey: key } : {}),
         fileIndex: file ? fileIndex++ : null,
       };
       if (file) form.append("references", file, file.name);
@@ -897,11 +928,17 @@ export default function BatchPanel({
     });
     form.set("referenceMeta", JSON.stringify(referenceMeta));
     const requestId = uid("task-submit");
+    const costSettings = loadCostSettings();
     const submissionKey = ["seedancevideo", "baoju"].includes(activeProfile.adapter) && Number(params.quantity) === 1 ? crypto.randomUUID() : "";
     if (submissionKey) {
+      const { costUnitPrice, costBillingUnit, costPriceRecordedAtMs } = withTaskCostSnapshot({
+        projectName: taskProjectName, profileId: activeProfile.id, model: activeProfile.model,
+        submittedResolution: params.resolution, submittedSeconds: params.duration,
+      }, costSettings);
+      const pricing = costUnitPrice === undefined ? undefined : { costUnitPrice, costBillingUnit, costPriceRecordedAtMs };
       form.set("clientSubmissionKey", submissionKey);
       setItems((values) => values.map((value) => value.id === item.id ? {
-        ...value, lastSubmission: { ...value.lastSubmission, idempotencyKey: submissionKey, requestStartedAt: Date.now() },
+        ...value, lastSubmission: { ...value.lastSubmission, idempotencyKey: submissionKey, requestStartedAt: Date.now(), pricing },
       } : value));
     }
     const startedAt = performance.now();
@@ -995,6 +1032,19 @@ export default function BatchPanel({
       error.idempotencyKey = body.idempotencyKey || submissionKey;
       throw error;
     }
+    if (Array.isArray(body.pandaAudioMaterials) && body.pandaAudioMaterials.length) {
+      const refreshed = {};
+      for (const material of body.pandaAudioMaterials) {
+        if (!referenceMeta.some((reference) => reference.projectAssetKey && reference.projectAssetKey === material.key) || !pandaAudioUpload(material)) continue;
+        refreshed[material.key] = {
+          url: material.url, uploadMode: material.uploadMode, expiresAt: material.expiresAt,
+          sizeBytes: material.bytes || uploadCache[material.key]?.sizeBytes || null,
+        };
+      }
+      Object.assign(uploadCache, refreshed);
+      setUploaded((current) => ({ ...current, ...refreshed }));
+      setUploadedProfileId(activeProfile.id);
+    }
     const created = Array.isArray(body.tasks) ? body.tasks : [body];
     const createdAtMs = batchStartedAt + sequence;
     const records = created.map((task, index) => ({
@@ -1030,8 +1080,9 @@ export default function BatchPanel({
       submitDurationMs: Math.round(performance.now() - startedAt),
       nextPollAt: Date.now() + pollDelayForAdapter(activeProfile.adapter),
     }));
-    await putTasks(records);
-    return records;
+    const pricedRecords = records.map((record) => withTaskCostSnapshot(record, costSettings));
+    await putTasks(pricedRecords);
+    return pricedRecords;
   }
 
   async function submitSelected(selectedItems, confirmAll = false, includeGenerated = false, options = {}) {
@@ -1338,6 +1389,7 @@ export default function BatchPanel({
         if (!result?.task) return [];
         const params = result.parameters || {};
         return [{ ...result.task, profileId: activeProfile.id, providerName: activeProfile.name,
+          ...(result.task.model === item.lastSubmission.model ? item.lastSubmission.pricing : {}),
           title: `第${String(item.section).padStart(2, "0")}节-${result.task.model}`,
           prompt: result.submittedPrompt,
           reuseSnapshot: taskReuseSnapshot({ prompt: item.prompt, references: item.references,
@@ -1451,6 +1503,18 @@ export default function BatchPanel({
 
   function updateItem(id, patch) {
     setItems((values) => values.map((item) => item.id === id ? { ...item, ...patch } : item));
+  }
+
+  function trimPrompts(itemId) {
+    if (busy) return;
+    const changes = new Map(items.filter((item) => (!itemId || item.id === itemId) && canBatchMatch(item))
+      .map((item) => [item.id, trimPromptStatistics(item.prompt)]).filter(([, result]) => result.removed > 0));
+    if (!changes.size) return onNotice("没有可精简的条目：需要【负面避坑】在前、【台词总字数】在后；处理中和已生成任务保持原样");
+    const removed = [...changes.values()].reduce((sum, result) => sum + result.removed, 0);
+    setItems((current) => current.map((item) => changes.has(item.id) && canBatchMatch(item)
+      ? { ...item, prompt: changes.get(item.id).prompt } : item));
+    setMention(null);
+    onNotice(`已精简 ${changes.size} 条提示词，共删除 ${removed} 字符；保留【负面避坑】及前文，从【台词总字数】起删除。原 TXT、素材和任务记录未改动；剩余长度请看各条字符数`);
   }
 
   function updateMention(itemId, value, cursor) {
@@ -1800,6 +1864,7 @@ export default function BatchPanel({
           </div>
         )) : <strong>尚未导入 TXT</strong>}</div><span>{items.length} 节 · 已匹配 {summary.matched || 0} · 生成中 {(summary.generating || 0) + (summary.submitted || 0) + (summary.submitting || 0)} · 已生成 {summary.generated || 0} · 失败 {(summary.failed || 0) + (summary.generation_failed || 0)}</span></div>
         <button disabled={!!busy || !items.length} onClick={matchAll}>{busy === "matching" ? "匹配中…" : "全部一键参考"}</button>
+        <button disabled={!!busy || !items.some(canBatchMatch)} title="保留负面避坑及前文，删除台词总字数和后续统计；不修改处理中和已生成任务" onClick={() => trimPrompts()}>全部一键减字数</button>
         <button disabled={!!busy || !items.length || !projectAssets.some((asset) => asset.kind === "audio")} onClick={matchAllAudio}>{busy === "matching-audio" ? "匹配音频中…" : "一键匹配音频"}</button>
         <button disabled={!!busy || !audioReferenceCount} onClick={removeAllAudioReferences}>移除全部音频参考（{audioReferenceCount}）</button>
         <button disabled={!!busy || !items.length} onClick={preuploadAll}>{busy === "uploading" ? "上传中…" : `预上传全部素材${validUploaded ? `（${validUploaded}）` : ""}`}</button>
@@ -2025,6 +2090,7 @@ export default function BatchPanel({
                   ))}</div>
                   <div className="batch-card-actions">
                     <button disabled={!!busy || !canBatchMatch(item)} onClick={() => matchOne(item.id)}>本节一键参考</button>
+                    <button disabled={!!busy || !canBatchMatch(item)} onClick={() => trimPrompts(item.id)} title="从【台词总字数】开始删除，保留【负面避坑】全部内容">一键减字数</button>
                     <label className="secondary-button file-button">手动添加素材<input type="file" multiple hidden accept="image/*,audio/*,video/*,.mov,.mp4" onChange={(event) => { addManualFiles(item.id, event.target.files); event.target.value = ""; }} /></label>
                     <button disabled={!!busy || !!issue || item.deferred} onClick={() => submitSelected([item], canBatchResubmit(item), canBatchResubmit(item))}>{canBatchResubmit(item) ? "用当前模型重新生成本节" : "开始生成本节"}</button>
                     {item.status === "generated" && (

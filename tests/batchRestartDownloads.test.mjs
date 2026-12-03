@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { batchSerializable, reconciledBatchTerminalState, removeBatchReferenceKind } from "../src/batchPrompts.js";
 import { batchItemDownloadCandidates, createBatchTaskLookup, recoverBatchItemTaskIds } from "../src/taskDownload.js";
 import { taskReuseSnapshot } from "../src/taskReuse.js";
+import { PANDA626_BASE_URL, SEEDANCE_VIDEO_BASE_URL, seedanceVideoBaseUrl } from "../src/seedanceVideoCatalog.js";
 import { reindexBatchReferences as reindex, reconcileBatchReferenceTags } from "../src/batchReferences.js";
 import { internalizeProjectAliases, normalizeImageReferenceBindings } from "../src/projectReferences.js";
 
@@ -142,20 +143,26 @@ test("historical display never inherits a download from another ID, source, sect
   assert.equal(synchronize([{ ...legacy, taskIds: [newTask.id] }], [task, newTask])[0].downloaded, false, "an unmarked new task cannot inherit the old task's receipt");
 });
 
-function submissionContext(adapter = "mock") {
+function submissionContext(adapter = "mock", { baseUrl, mockResponse } = {}) {
   const requests = [];
   const notices = [];
   const context = vm.createContext({
-    projectAssets: [], activeProfile: { id: "mock", adapter, name: "本地测试", model: "mock" },
+    loadCostSettings: () => ({}),
+    withTaskCostSnapshot: (record) => record, taskReuseSnapshot, pollDelayForAdapter: () => 0, putTasks: async () => {},
+    crypto, projectName: "", taskProjectName: "", sourceName: "", setItems: () => {},
+    PANDA626_BASE_URL, seedanceVideoBaseUrl,
+    projectAssets: [], activeProfile: { id: "mock", adapter, baseUrl, name: "本地测试", model: "mock" },
     uploadedProfileId: "mock", uploaded: {}, reindex, reconcileBatchReferenceTags,
     internalizeProjectAliases, normalizeImageReferenceBindings, FormData, performance,
     parametersFor: () => ({ duration: 15, resolution: "720p", ratio: "16:9", quantity: 1 }),
     fixedContent: "", autoReference: false, headers: {}, submissionMode: "ordered_rush",
     uid: () => "local-mock", recordDiagnostic: () => {}, diagnosticHeaders: () => ({}),
     onNotice: (notice) => notices.push(notice), configuredUploadBatchSize: () => 1, retryableMaterialUploadStatus: () => false,
-    setUploaded: () => {}, setUploadedProfileId: () => {},
+    setUploaded: (update) => { context.uploaded = typeof update === "function" ? update(context.uploaded) : update; },
+    setUploadedProfileId: () => {},
     fetch: async (url, options) => {
       requests.push({ url, options });
+      if (mockResponse) return mockResponse(url, options);
       return { ok: false, status: 400, json: async () => ({ message: "Local mock stops before task creation" }) };
     },
   });
@@ -215,6 +222,89 @@ test("a restored manual HTTP reference is passed to task metadata instead of an 
   await assert.rejects(context.submitOne(item, "batch", {}, 0, 0), /Local mock stops/);
   assert.equal(requests.length, 1);
   assert.equal(JSON.parse(requests[0].options.body.get("referenceMeta"))[0].url, reference.url);
+});
+
+test("Panda preuploads local audio despite a live legacy cache and preserves its native image cache", async () => {
+  const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
+  const temporaryExpiresAt = Date.now() + 60_000;
+  const signedUrl = "https://cos.example.test/audio.wav?signature=signed";
+  const { context, requests } = submissionContext("seedancevideo", {
+    baseUrl: PANDA626_BASE_URL,
+    mockResponse: (url, options) => {
+      assert.equal(url, "/api/materials");
+      const [meta] = JSON.parse(options.body.get("referenceMeta"));
+      assert.equal(meta.kind, "audio");
+      return { ok: true, status: 200, json: async () => ({
+        expiresAt: temporaryExpiresAt,
+        materials: [{ key: meta.projectAssetKey, url: signedUrl, uploadMode: "panda-audio-cos", expiresAt }],
+      }) };
+    },
+  });
+  const file = new File(["local audio"], "voice.wav", { type: "audio/wav" });
+  const audio = { kind: "audio", source: "automatic", name: file.name, projectAssetKey: "audio:voice.wav", file };
+  const image = { kind: "image", source: "automatic", name: "ref.png", projectAssetKey: "image:ref.png" };
+  const previous = {
+    [audio.projectAssetKey]: { url: "https://tmpfiles.org/dl/123/voice.wav", expiresAt: temporaryExpiresAt },
+    [image.projectAssetKey]: { url: "https://panda626.com/api/uploaded-image/ref.png", expiresAt: temporaryExpiresAt },
+  };
+  const item = { ...fixture(), references: [image, audio] };
+  const cache = await context.preuploadItems([item], true, previous);
+  assert.equal(requests.length, 1);
+  assert.equal(await requests[0].options.body.getAll("references")[0].text(), "local audio");
+  assert.equal(cache[context.uploadKey(item, audio)].url, signedUrl);
+  assert.equal(cache[context.uploadKey(item, audio)].expiresAt, expiresAt);
+  assert.equal(cache[context.uploadKey(item, image)], previous[image.projectAssetKey]);
+});
+
+test("Panda sends an expired COS reference for re-signing and saves the replacement without sending audio bytes", async () => {
+  const renewed = {
+    url: "https://cos.example.test/audio.wav?signature=renewed", uploadMode: "panda-audio-cos",
+    expiresAt: Date.now() + 60_000, bytes: 90,
+  };
+  const { context, requests } = submissionContext("seedancevideo", {
+    baseUrl: "https://www.panda626.com/v1",
+    mockResponse: (url, options) => {
+      assert.equal(url, "/api/tasks");
+      const [meta] = JSON.parse(options.body.get("referenceMeta"));
+      assert.equal(meta.url, expired.url);
+      assert.equal(meta.fileIndex, null);
+      assert.equal(meta.projectAssetKey, key);
+      return { ok: true, status: 200, json: async () => ({
+        tasks: [{ id: "mock-task" }], pandaAudioMaterials: [{ key, ...renewed }],
+      }) };
+    },
+  });
+  const audio = { kind: "audio", source: "manual", name: "voice.wav", id: "voice" };
+  const item = { ...fixture(), references: [audio] };
+  const key = context.uploadKey(item, audio);
+  const expired = { ...renewed, url: "https://cos.example.test/audio.wav?signature=expired", expiresAt: Date.now() - 1 };
+  const cache = { [key]: expired };
+  await context.preuploadItems([item], true, cache);
+  assert.equal(requests.length, 0);
+  await context.submitOne(item, "batch", cache, 0, 0);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].options.body.getAll("references").length, 0);
+  assert.equal(context.uploaded[key].url, renewed.url);
+  assert.equal(cache[key].expiresAt, renewed.expiresAt);
+});
+
+test("Panda requires the local file for a legacy audio URL while 772808 still accepts the saved URL", async () => {
+  const audio = { kind: "audio", source: "manual", name: "voice.wav", id: "voice", url: "https://tmpfiles.org/dl/123/voice.wav" };
+  const item = { ...fixture(), references: [audio] };
+  const panda = submissionContext("seedancevideo", { baseUrl: PANDA626_BASE_URL });
+  const legacy = submissionContext("seedancevideo", { baseUrl: SEEDANCE_VIDEO_BASE_URL });
+  const cache = { [legacy.context.uploadKey(item, audio)]: { url: audio.url, expiresAt: Date.now() + 60_000 } };
+  await assert.rejects(panda.context.preuploadItems([item], true, cache), /voice\.wav.*\u91cd\u65b0\u9009\u62e9/);
+  await assert.rejects(panda.context.submitOne(item, "batch", cache, 0, 0), /voice\.wav.*\u91cd\u65b0\u9009\u62e9/);
+  assert.equal(panda.requests.length, 0);
+
+  const rawAudio = { ...audio, file: new File(["local audio"], "voice.wav") };
+  await assert.rejects(panda.context.submitOne({ ...item, references: [rawAudio] }, "batch", cache, 0, 0), /Local mock stops/);
+  assert.equal(JSON.parse(panda.requests[0].options.body.get("referenceMeta"))[0].url, "");
+  assert.equal(await panda.requests[0].options.body.getAll("references")[0].text(), "local audio");
+
+  await assert.rejects(legacy.context.submitOne(item, "batch", cache, 0, 0), /Local mock stops/);
+  assert.equal(JSON.parse(legacy.requests[0].options.body.get("referenceMeta"))[0].url, audio.url);
 });
 
 test("a manual reference restored from its exact project asset remains submit-ready", async () => {

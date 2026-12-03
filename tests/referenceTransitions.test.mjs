@@ -42,6 +42,7 @@ function context(names = filenames) {
   const notices = [];
   let uidSequence = 0;
   const ctx = vm.createContext({
+    loadCostSettings: () => ({}),
     projectAssets, reindex, reconcileBatchReferenceTags, imageReferenceIssues, batchImageReferenceIssues,
     internalizeProjectAliases, normalizeImageReferenceBindings, planProjectReferences,
     readMediaDuration: async () => null, uid: (prefix) => `${prefix}-${++uidSequence}`,
